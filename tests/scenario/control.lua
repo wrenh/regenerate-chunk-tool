@@ -12,6 +12,24 @@ local vanished_resource_position
 local vanished_oil_position, vanished_oil_amount, vanished_oil_initial
 local expected_failures = 0
 local uranium_surface, uranium_pipe, uranium_kept, uranium_missing, uranium_amounts, uranium_area
+local cliff_area, cliff_context, cliff_reference, cliff_building, cliff_paving, cliff_terrain
+local water_buildings, water_tiles, water_terrain
+local water_ore = { x = 130.5, y = 134.5 }
+local water_oil = { x = 147.5, y = 147.5 }
+local water_supported = { x = 139.5, y = 134.5 }
+local water_supported_amount
+local creep_names = { "enemy-decal", "enemy-decal-transparent", "worms-decal", "shroom-decal",
+  "lichen-decal", "red-croton", "red-pita", "muddy-stump" }
+local creep_area = { left_top = { x = 128, y = 128 }, right_bottom = { x = 288, y = 160 } }
+local creep_expected, creep_neighbor_expected, creep_building
+local creep_neighbor = { left_top = { x = 288, y = 128 }, right_bottom = { x = 320, y = 160 } }
+local player_skip_area = { left_top = { x = 128, y = 128 }, right_bottom = { x = 256, y = 160 } }
+local player_skip_character, player_skip_ore, player_skip_tiles, player_skip_structure, player_skip_progress
+local nuclear_mark, nuclear_neighbor_mark, nuclear_expected_decoratives, nuclear_neighbor_decoratives
+local nuclear_tiles, nuclear_natural_tiles, nuclear_building, nuclear_paving, ordinary_scorch
+local new_nuclear_mark
+local operating_drill, operating_belt, operating_target, operating_harvested
+local protected_rail, rail_soft_added
 
 local function dispatch(name, values)
   values.name, values.player_index, values.tick = name, player.index, game.tick
@@ -22,12 +40,38 @@ local function panel()
   return assert(player.gui.screen[PANEL], "The regeneration panel is missing")
 end
 
+local function assert_checked_defaults()
+  for _, element in ipairs(panel().content.children) do
+    if element.type == "checkbox" then
+      assert(element.state == (element.name ~= "protect") and element.enabled == (element.name ~= "protect") and element.visible,
+        "A default option is not checked and available: " .. element.name)
+    end
+  end
+end
+
+local function assert_skip_modes(chunks, tiles)
+  local content = panel().content
+  local options = remote.call("regenerate-chunk-tests", "options", player.index)
+  assert(content.protect.state == chunks and content.preserve.state == tiles and options.preserve_tiles == tiles,
+    "The mutually exclusive skip modes or merged tile behavior are inconsistent")
+  assert(content.protect.enabled == not tiles and content.protect.visible
+    and content.preserve.enabled == not chunks and content.preserve.visible
+    and not content.preserve_tiles and content.protect.style.left_margin == content.preserve.style.left_margin,
+    "The skip modes are nested, have incorrect enabled states or still expose the old separate tile control")
+end
+
 local function click(element)
   dispatch(defines.events.on_gui_click, { element = element, button = defines.mouse_button_type.left })
 end
 
 local function option(name, value)
   local content = panel().content
+  if value and name == "protect" and content.preserve.state then
+    option("preserve", false)
+  elseif value and name == "preserve" and content.protect.state then
+    option("protect", false)
+  end
+  content = panel().content
   local element = assert(content[name == "confirm" and "confirm_action" or name])
   element.state = value
   dispatch(defines.events.on_gui_checked_state_changed, { element = element })
@@ -38,8 +82,24 @@ local function select(area)
 end
 
 local function confirm()
+  local confirmation = panel().content.confirmation
+  assert(confirmation.actions.confirm.enabled and not confirmation.blocked_reason,
+    "A valid selection still has disabled confirmation or a blocking reason")
   click(panel().content.confirmation.actions.confirm)
   assert(remote.call("regenerate-chunk-tests", "job"), "Confirmation did not start a reset job")
+end
+
+local function assert_blocked_confirmation(key, players, structures, ungenerated)
+  local confirmation = panel().content.confirmation
+  assert(not confirmation.actions.confirm.enabled and confirmation.blocked_reason
+    and confirmation.blocked_reason.visible and confirmation.blocked_reason.caption[1] == key
+    and confirmation.actions.confirm.tooltip[1] == key and confirmation.blocked_hint.visible,
+    "Disabled confirmation does not show a visible reason, tooltip and guidance")
+  if key == "rct.confirm-no-eligible" then
+    local caption = confirmation.blocked_reason.caption
+    assert(tonumber(caption[2]) == players and tonumber(caption[3]) == structures and tonumber(caption[4]) == ungenerated,
+      "The disabled confirmation reason has incorrect skipped counts")
+  end
 end
 
 local function tile_snapshot(area)
@@ -50,6 +110,18 @@ local function tile_snapshot(area)
     end
   end
   return table.concat(result, ",")
+end
+
+local function owned_decoratives(area, names)
+  local result = {}
+  for _, decorative in pairs(surface.find_decoratives_filtered({ area = area, name = names })) do
+    local position = decorative.position
+    if position.x >= area.left_top.x and position.x < area.right_bottom.x
+      and position.y >= area.left_top.y and position.y < area.right_bottom.y then
+      result[#result + 1] = decorative
+    end
+  end
+  return result
 end
 
 local function counts()
@@ -160,15 +232,588 @@ local function assert_gleba_clear()
   end
 end
 
+local function cliff_snapshot(candidate)
+  local result = {}
+  for _, entity in pairs(candidate.find_entities_filtered({ area = cliff_context, type = "cliff" })) do
+    local position = entity.position
+    if position.x >= cliff_context.left_top.x and position.x < cliff_context.right_bottom.x
+      and position.y >= cliff_context.left_top.y and position.y < cliff_context.right_bottom.y then
+      result[tile_key(position)] = { name = entity.name, orientation = entity.cliff_orientation }
+    end
+  end
+  return result
+end
+
+local function assert_cliffs()
+  local actual, expected = cliff_snapshot(surface), cliff_snapshot(cliff_reference)
+  local count = 0
+  for position, wanted in pairs(expected) do
+    local entity = assert(actual[position], "A native cliff or neighboring end cap is missing")
+    assert(entity.name == wanted.name and entity.orientation == wanted.orientation,
+      "A cliff end cap differs at " .. position .. ": " .. entity.orientation .. " instead of " .. wanted.orientation)
+    actual[position] = nil
+    count = count + 1
+  end
+  assert(next(actual) == nil, "An unexpected or duplicate cliff was created")
+  assert(cliff_building.valid and cliff_building.get_item_count("iron-plate") == 100
+    and tile_snapshot(cliff_area) == cliff_terrain, "Cliff restoration changed a building, inventory or terrain")
+  for _, entity in pairs(surface.find_entities_filtered({ area = cliff_context, type = "cliff" })) do
+    assert(#surface.find_entities_filtered({ area = entity.bounding_box, force = player.force }) == 0,
+      "A cliff collision footprint overlaps a player building")
+  end
+  for _, position in ipairs(cliff_paving) do
+    assert(#surface.find_entities_filtered({
+      area = { { position.x, position.y }, { position.x + 1, position.y + 1 } }, type = "cliff"
+    }) == 0, "A cliff was restored on preserved player paving")
+  end
+  return count
+end
+
+local function assert_water_resources(buildings)
+  assert(surface.count_entities_filtered({ area = selected_area, name = { "rct-test-ore", "rct-test-oil" } }) == 0,
+    "Water-occluded resources were regenerated on player landfill")
+  local supported = assert(surface.find_entities_filtered({
+    name = "rct-test-seafloor-ore", position = water_supported, radius = 0.01
+  })[1], "A resource legitimately generated on native water was erased")
+  assert(supported.amount == water_supported_amount,
+    "Native water exclusion changed an eligible deposit to " .. supported.amount .. " instead of " .. water_supported_amount)
+  if buildings then
+    for _, building in ipairs(water_buildings) do
+      assert(building.valid and building.get_item_count("iron-plate") == 100,
+        "Water resource exclusion changed a player building or its inventory")
+    end
+  end
+  assert(tile_snapshot(selected_area) == water_terrain, "Water resource exclusion changed preserved terrain")
+  for _, saved in ipairs(water_tiles) do
+    local tile = surface.get_tile(saved.position)
+    assert(tile.name == saved.name and tile.hidden_tile == saved.hidden and tile.double_hidden_tile == saved.double_hidden,
+      "Water resource exclusion changed preserved player tile layers")
+  end
+end
+
+local function add_water_resource_artifacts()
+  assert(surface.create_entity({ name = "rct-test-ore", position = water_ore, amount = 17, force = "neutral" }))
+  assert(surface.create_entity({ name = "rct-test-oil", position = water_oil, amount = 123456, force = "neutral" }))
+end
+
+local function start_water_resources()
+  local settings = {
+    seed = 731, default_enable_all_autoplace_controls = false,
+    autoplace_settings = {
+      entity = { treat_missing_as_default = false,
+        settings = { ["rct-test-ore"] = {}, ["rct-test-oil"] = {}, ["rct-test-seafloor-ore"] = {} } },
+      tile = { treat_missing_as_default = false, settings = { ["rct-test-water"] = {} } },
+      decorative = { treat_missing_as_default = false, settings = {} }
+    }
+  }
+  surface = game.create_surface("water-occluded-resources", settings)
+  surface.request_to_generate_chunks({ 144, 144 }, 0)
+  surface.force_generate_chunk_requests()
+  assert(surface.get_tile(water_ore).collides_with("water_tile"), "The resource fixture is not originally water")
+  assert(surface.count_entities_filtered({ area = selected_area, name = { "rct-test-ore", "rct-test-oil" } }) == 0,
+    "The original water did not occlude native resource placement")
+  local supported = assert(surface.find_entities_filtered({
+    name = "rct-test-seafloor-ore", position = water_supported, radius = 0.01
+  })[1], "The native fixture did not generate an eligible seafloor deposit")
+  water_supported_amount = 17
+  supported.amount = water_supported_amount
+  local richness = surface.calculate_tile_properties({ "entity:rct-test-ore:richness" }, { { 130, 134 } })
+  assert(richness["entity:rct-test-ore:richness"][1] > 0, "The water fixture has no raw resource richness")
+  water_buildings, water_tiles = {}, {}
+  local tiles = {}
+  for _, position in ipairs({ water_ore, water_oil, water_supported }) do
+    for x = math.floor(position.x) - 2, math.floor(position.x) + 2 do
+      for y = math.floor(position.y) - 2, math.floor(position.y) + 2 do
+        tiles[#tiles + 1] = { name = "landfill", position = { x = x, y = y } }
+      end
+    end
+  end
+  surface.set_tiles(tiles, false, false, false)
+  surface.set_tiles({ { name = "concrete", position = water_ore }, { name = "concrete", position = water_oil } },
+    false, false, false)
+  for _, saved in ipairs(tiles) do
+    local tile = surface.get_tile(saved.position)
+    water_tiles[#water_tiles + 1] = {
+      position = saved.position, name = tile.name, hidden = tile.hidden_tile, double_hidden = tile.double_hidden_tile
+    }
+  end
+  for _, position in ipairs({ water_ore, water_oil, water_supported }) do
+    local building = assert(surface.create_entity({ name = "steel-chest", position = position, force = player.force }))
+    building.insert({ name = "iron-plate", count = 100 })
+    water_buildings[#water_buildings + 1] = building
+  end
+  water_terrain = tile_snapshot(selected_area)
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 144, 144 } })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  option("cliffs", false)
+  option("preserve", true)
+  option("refill", false)
+  select()
+  confirm()
+  phase, ticks = "water-entities", game.tick
+end
+
+local function creep_snapshot(area)
+  local result = {}
+  for _, decorative in pairs(surface.find_decoratives_filtered({ area = area, name = creep_names })) do
+    local position = decorative.position
+    if position.x >= area.left_top.x and position.x < area.right_bottom.x
+      and position.y >= area.left_top.y and position.y < area.right_bottom.y then
+      local key = decorative.decorative.name .. ":" .. tile_key(position)
+      result[key] = (result[key] or 0) + decorative.amount
+    end
+  end
+  return result
+end
+
+local function assert_creep(expected)
+  local actual = creep_snapshot(creep_area)
+  for key, amount in pairs(expected) do
+    assert(actual[key] == amount, "Existing creep position or amount changed: " .. key)
+    actual[key] = nil
+  end
+  assert(next(actual) == nil, "New biter creep was generated or excluded creep remains")
+  local adjacent = creep_snapshot(creep_neighbor)
+  for key, amount in pairs(creep_neighbor_expected) do
+    assert(adjacent[key] == amount, "Creep in an unselected neighboring chunk was changed")
+    adjacent[key] = nil
+  end
+  assert(next(adjacent) == nil, "New creep appeared in the unselected neighboring chunk")
+end
+
+local function add_creep()
+  surface.create_decoratives({ check_collision = false, decoratives = {
+    { name = "enemy-decal", position = { 130, 130 }, amount = 255 },
+    { name = "enemy-decal", position = { 130, 130 }, amount = 45 },
+    { name = "enemy-decal-transparent", position = { 200, 140 }, amount = 2 },
+    { name = "worms-decal", position = { 270, 150 }, amount = 3 },
+    { name = "shroom-decal", position = { 194, 136 }, amount = 1 },
+    { name = "lichen-decal", position = { 210, 136 }, amount = 2 },
+    { name = "red-croton", position = { 226, 136 }, amount = 1 },
+    { name = "red-pita", position = { 242, 136 }, amount = 2 },
+    { name = "muddy-stump", position = { 260, 136 }, amount = 1 }
+  } })
+end
+
+local function start_creep_tests()
+  local settings = {
+    seed = 731, default_enable_all_autoplace_controls = false,
+    property_expression_names = { ["entity:rct-test-nest:probability"] = "rct-test-creep-nest-probability" },
+    autoplace_settings = {
+      entity = { treat_missing_as_default = false, settings = { ["rct-test-nest"] = {} } },
+      decorative = { treat_missing_as_default = false,
+        settings = { ["rct-test-decoration"] = {}, ["enemy-decal"] = {},
+          ["enemy-decal-transparent"] = {}, ["worms-decal"] = {}, ["shroom-decal"] = {},
+          ["lichen-decal"] = {}, ["red-croton"] = {}, ["red-pita"] = {}, ["muddy-stump"] = {},
+          ["light-mud-decal"] = {}, ["dark-mud-decal"] = {} } }
+    }
+  }
+  surface = game.create_surface("native-creep-preservation", settings)
+  surface.request_to_generate_chunks({ 208, 144 }, 3)
+  surface.force_generate_chunk_requests()
+  assert(next(creep_snapshot(creep_area)), "The native generator did not create the creep fixture")
+  assert(next(creep_snapshot({ left_top = { x = 240, y = 128 }, right_bottom = { x = 256, y = 160 } }))
+    and next(creep_snapshot({ left_top = { x = 256, y = 128 }, right_bottom = { x = 272, y = 160 } })),
+    "Native nests did not create creep at the regeneration-batch boundary")
+  assert(#owned_decoratives(creep_area, "rct-test-decoration") > 0,
+    "The creep fixture did not generate unrelated decoratives; tile=" .. surface.get_tile(200, 140).name)
+  surface.destroy_decoratives({ name = creep_names })
+  add_creep()
+  surface.create_decoratives({ check_collision = false,
+    decoratives = { { name = "enemy-decal", position = { 288, 144 }, amount = 11 } } })
+  creep_expected, creep_neighbor_expected = creep_snapshot(creep_area), creep_snapshot(creep_neighbor)
+  assert(next(creep_expected), "The native creep preservation fixture is empty")
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 208, 144 } })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  assert(panel().content.preserve_creep.state and panel().content.preserve_creep.enabled
+    and panel().content.preserve_creep.visible, "Preserve biter creep is not enabled by default")
+  option("preserve", false)
+  option("enemies", false)
+  option("cliffs", false)
+  option("resources", false)
+  option("preserve_creep", false)
+  select(creep_area)
+  confirm()
+  phase, ticks = "creep-broader-cleared", game.tick
+end
+
+local function assert_player_skip_summary(selected, skipped, players)
+  local status = panel().content.status.caption
+  assert(tonumber(status[3]) == selected and tonumber(status[4]) == skipped and tonumber(status[8]) == players,
+    "The summary lost selected or player-skipped chunks: " .. helpers.table_to_json(status))
+  assert(player_skip_character.valid and player_skip_structure.valid
+    and player_skip_structure.get_item_count("iron-plate") == 50
+    and player_skip_ore.valid and player_skip_ore.amount == 23
+    and tile_snapshot(selected_area) == player_skip_tiles,
+    "A player-protected chunk or protected structure was changed")
+end
+
+local function start_player_skip_tests()
+  local settings = {
+    seed = 731, default_enable_all_autoplace_controls = false,
+    autoplace_settings = {
+      entity = { treat_missing_as_default = false, settings = { ["rct-test-ore"] = {} } },
+      decorative = { treat_missing_as_default = false, settings = {} }
+    }
+  }
+  surface = game.create_surface("player-skipped-summary", settings)
+  for _, x in ipairs({ 144, 176, 208 }) do surface.request_to_generate_chunks({ x, 144 }, 0) end
+  surface.force_generate_chunk_requests()
+  assert(not surface.is_chunk_generated({ x = 7, y = 4 }), "The ungenerated summary fixture was generated")
+  player_skip_ore = assert(surface.find_entities_filtered({ area = selected_area, name = "rct-test-ore" })[1])
+  player_skip_ore.amount = 23
+  player_skip_tiles = tile_snapshot(selected_area)
+  player_skip_structure = assert(surface.create_entity({ name = "steel-chest", position = { 208, 144 }, force = player.force }))
+  player_skip_structure.insert({ name = "iron-plate", count = 50 })
+  player_skip_character = assert(surface.create_entity({ name = "character", position = { 132, 140 }, force = player.force }))
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 132, 140 } })
+  player.set_controller({ type = defines.controllers.character, character = player_skip_character })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  option("protect", true)
+  option("resources", false)
+  option("cliffs", false)
+  select(player_skip_area)
+  local preview = assert(remote.call("regenerate-chunk-tests", "pending", player.index))
+  assert(preview.count == 1 and preview.skipped.players == 1 and preview.skipped.structures == 1
+    and preview.skipped.ungenerated == 1, "The mixed skip preview counts are incorrect")
+  confirm()
+  phase, ticks = "player-skipped-preview", game.tick
+end
+
+local function nuclear_decoratives(area)
+  local result = {}
+  for _, decorative in ipairs(owned_decoratives(area, "nuclear-ground-patch")) do
+    result[tile_key(decorative.position)] = decorative.amount
+  end
+  return result
+end
+
+local function assert_nuclear_decoratives(area, expected)
+  local actual = nuclear_decoratives(area)
+  for position, amount in pairs(expected) do
+    assert(actual[position] == amount, "A nuclear ground decal changed at " .. position)
+    actual[position] = nil
+  end
+  assert(next(actual) == nil, "New nuclear ground decals were generated")
+end
+
+local function assert_nuclear_neighbor()
+  assert(nuclear_neighbor_mark.valid and not nuclear_neighbor_mark.corpse_expires
+    and surface.get_tile(176, 144).name == "nuclear-ground", "Unselected nuclear residue was changed")
+  assert_nuclear_decoratives(neighbor, nuclear_neighbor_decoratives)
+end
+
+local function add_nuclear_residue()
+  local tiles = {}
+  for _, position in ipairs(nuclear_tiles) do tiles[#tiles + 1] = { name = "nuclear-ground", position = position } end
+  surface.set_tiles(tiles, false, false, false)
+  nuclear_mark = assert(surface.create_entity({ name = "huge-scorchmark", position = { 136, 136 }, force = "neutral" }))
+  nuclear_mark.corpse_expires = false
+  surface.create_decoratives({ check_collision = false,
+    decoratives = { { name = "nuclear-ground-patch", position = { 148, 148 }, amount = 7 } } })
+end
+
+local function start_nuclear_tests()
+  local settings = {
+    seed = 731, default_enable_all_autoplace_controls = false,
+    autoplace_settings = {
+      entity = { treat_missing_as_default = false, settings = { ["rct-test-remnant"] = {} } },
+      decorative = { treat_missing_as_default = false,
+        settings = { ["rct-test-decoration"] = {}, ["nuclear-ground-patch"] = {} } }
+    }
+  }
+  surface = game.create_surface("nuclear-scorch-options", settings)
+  surface.request_to_generate_chunks({ 144, 144 }, 0)
+  surface.request_to_generate_chunks({ 176, 144 }, 0)
+  surface.force_generate_chunk_requests()
+  neighbor = { left_top = { x = 160, y = 128 }, right_bottom = { x = 192, y = 160 } }
+  assert(next(nuclear_decoratives(selected_area)), "The native generator did not create the nuclear decal fixture")
+  surface.destroy_decoratives({ name = "nuclear-ground-patch" })
+  nuclear_tiles = { { x = 132, y = 132 }, { x = 133, y = 132 }, { x = 134, y = 132 } }
+  nuclear_natural_tiles = {}
+  for _, position in ipairs(nuclear_tiles) do nuclear_natural_tiles[tile_key(position)] = surface.get_tile(position).name end
+  add_nuclear_residue()
+  surface.set_tiles({ { name = "nuclear-ground", position = { 176, 144 } } }, false, false, false)
+  nuclear_neighbor_mark = assert(surface.create_entity({ name = "huge-scorchmark", position = { 176, 144 }, force = "neutral" }))
+  nuclear_neighbor_mark.corpse_expires = false
+  surface.create_decoratives({ check_collision = false,
+    decoratives = { { name = "nuclear-ground-patch", position = { 160, 144 }, amount = 11 } } })
+  nuclear_expected_decoratives, nuclear_neighbor_decoratives = nuclear_decoratives(selected_area), nuclear_decoratives(neighbor)
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 144, 144 } })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  assert(panel().content.preserve_scorch.state and panel().content.preserve_scorch.enabled,
+    "Nuclear scorch preservation is not available by default")
+  option("preserve", false)
+  option("other", false)
+  option("decoratives", false)
+  option("resources", false)
+  option("cliffs", false)
+  select()
+  confirm()
+  phase, ticks = "nuclear-full-kept", game.tick
+end
+
+local function start_unsafe_scorch_test()
+  local settings = {
+    seed = 731, default_enable_all_autoplace_controls = false,
+    autoplace_settings = {
+      entity = { treat_missing_as_default = false, settings = { ["rct-test-ore"] = {} } },
+      tile = { treat_missing_as_default = false, settings = { ["rct-test-water"] = {} } },
+      decorative = { treat_missing_as_default = false, settings = {} }
+    }
+  }
+  surface = game.create_surface("unsafe-nuclear-ground", settings)
+  surface.request_to_generate_chunks({ 144, 144 }, 0)
+  surface.force_generate_chunk_requests()
+  assert(surface.get_tile(132, 132).collides_with("water_tile"), "The unsafe scorch fixture was not originally water")
+  surface.set_tiles({ { name = "nuclear-ground", position = { 132, 132 } } }, false, false, false)
+  nuclear_building = assert(surface.create_entity({ name = "steel-chest", position = { 132.5, 132.5 }, force = player.force }))
+  nuclear_building.insert({ name = "iron-plate", count = 50 })
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 144, 144 } })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  option("resources", false)
+  option("cliffs", false)
+  option("preserve_scorch", false)
+  select()
+  confirm()
+  expected_failures = 1
+  phase, ticks = "nuclear-unsafe-clear", game.tick
+end
+
+local function harvest_miner()
+  operating_harvested = operating_harvested
+    + operating_belt.get_transport_line(1).remove_item({ name = "iron-ore", count = 1000 })
+    + operating_belt.get_transport_line(2).remove_item({ name = "iron-ore", count = 1000 })
+end
+
+local function start_mining_test()
+  surface = game.create_surface("preserved-miner-connections", {
+    seed = 731, default_enable_all_autoplace_controls = false,
+    autoplace_settings = {
+      entity = { treat_missing_as_default = false, settings = { ["rct-test-ore"] = {} } },
+      decorative = { treat_missing_as_default = false, settings = {} }
+    }
+  })
+  surface.request_to_generate_chunks({ 144, 144 }, 0)
+  surface.force_generate_chunk_requests()
+  operating_target = assert(surface.find_entities_filtered({
+    name = "rct-test-ore", position = { 133.5, 135.5 }, radius = 0.01
+  })[1])
+  operating_target.amount = 1000
+  for _, resource in pairs(surface.find_entities_filtered({ area = selected_area, type = "resource" })) do
+    if resource ~= operating_target then assert(resource.destroy()) end
+  end
+  operating_drill = assert(surface.create_entity({ name = "electric-mining-drill", position = { 135.5, 135.5 },
+    direction = defines.direction.north, force = player.force }))
+  local drop = operating_drill.drop_position
+  operating_belt = assert(surface.create_entity({ name = "transport-belt",
+    position = { x = math.floor(drop.x) + 0.5, y = math.floor(drop.y) + 0.5 },
+    direction = defines.direction.north, force = player.force }))
+  assert(surface.create_entity({ name = "electric-energy-interface", position = { 141, 136 }, force = player.force }))
+  assert(surface.create_entity({ name = "medium-electric-pole", position = { 138.5, 135.5 }, force = player.force }))
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 144, 144 } })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  for _, name in ipairs({ "enemies", "trees", "rocks", "cliffs", "decoratives", "other" }) do option(name, false) end
+  expected_failures, operating_harvested = 0, 0
+  phase, ticks = "miner-warmup", game.tick
+end
+
+local function start_rail_test()
+  surface = game.create_surface("preserved-rail-decorations", {
+    seed = 731, default_enable_all_autoplace_controls = false,
+    autoplace_settings = {
+      entity = { treat_missing_as_default = false, settings = { ["rct-test-rock"] = {} } },
+      decorative = { treat_missing_as_default = false,
+        settings = { ["rct-test-rail-rock"] = {}, ["rct-test-rail-grass"] = {}, ["rct-test-decoration"] = {} } }
+    }
+  })
+  surface.request_to_generate_chunks({ 144, 144 }, 0)
+  surface.request_to_generate_chunks({ 112, 144 }, 0)
+  surface.force_generate_chunk_requests()
+  for _, rock in pairs(surface.find_entities_filtered({ area = selected_area, name = "rct-test-rock" })) do assert(rock.destroy()) end
+  surface.destroy_decoratives({ name = "rct-test-rail-rock", area = selected_area })
+  surface.create_decoratives({ check_collision = false, decoratives = {
+    { name = "rct-test-rail-rock", position = { 144, 136 }, amount = 1 },
+    { name = "rct-test-rail-rock", position = { 145, 136 }, amount = 1 },
+    { name = "rct-test-rail-grass", position = { 144, 136 }, amount = 2 }
+  } })
+  player.set_controller({ type = defines.controllers.god })
+  assert(player.teleport({ 144, 140 }, surface))
+  player.force.chart(surface, selected_area)
+  assert(player.cursor_stack.set_stack({ name = "rail", count = 10 }))
+  player.build_from_cursor({ position = { 144, 136 }, direction = defines.direction.north })
+  protected_rail = assert(surface.find_entities_filtered({ name = "straight-rail", limit = 1 })[1],
+    "Native player placement did not build the rail fixture")
+  assert(#surface.find_decoratives_filtered({ area = protected_rail.bounding_box, name = "rct-test-rail-rock" }) == 0,
+    "Native rail placement did not remove the hard rock decoration fixture")
+  assert(#surface.find_decoratives_filtered({ area = protected_rail.bounding_box, name = "rct-test-rail-grass" }) > 0,
+    "Native rail placement did not retain soft grass")
+  log("REGENERATE_CHUNK_TEST: native rail placement clears hard rocks and retains soft grass; policy="
+    .. protected_rail.prototype.remove_decoratives .. ", building=" .. tostring(protected_rail.prototype.is_building))
+  assert(player.teleport({ 112, 144 }, surface))
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  for _, name in ipairs({ "enemies", "trees", "cliffs", "resources", "other" }) do option(name, false) end
+  select()
+  confirm()
+  phase, ticks = "rail-regenerated", game.tick
+end
+
+local function check_disabled_confirm_reasons()
+  surface = game.create_surface("disabled-confirmation-reasons", { seed = 731 })
+  surface.generate_with_lab_tiles = true
+  surface.request_to_generate_chunks({ 176, 176 }, 1)
+  surface.force_generate_chunk_requests()
+  for x = 4, 6 do
+    for y = 4, 6 do
+      assert(surface.create_entity({ name = "steel-chest", position = { x * 32 + 16, y * 32 + 16 }, force = player.force }))
+    end
+  end
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 176, 176 } })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  option("protect", true)
+  local area = { left_top = { x = 128, y = 128 }, right_bottom = { x = 224, y = 224 } }
+  select(area)
+  assert_blocked_confirmation("rct.confirm-no-eligible", 0, 9, 0)
+  assert(tonumber(panel().content.confirmation.blocked_reason.caption[5]) == 9
+    and panel().content.confirmation.blocked_hint.caption[1] == "rct.confirm-structures-hint",
+    "The all-nine-structure case does not explain safe tile-skipping mode")
+  click(panel().content.confirmation.actions.cancel)
+  option("preserve", true)
+  select(area)
+  assert(panel().content.confirmation.actions.confirm.enabled and not panel().content.confirmation.blocked_reason,
+    "Switching to tile skipping did not enable a valid selection")
+  remote.call("regenerate-chunk-tests", "preview_busy", true)
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  assert_blocked_confirmation("rct.busy")
+  remote.call("regenerate-chunk-tests", "preview_busy", false)
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  assert(panel().content.confirmation.actions.confirm.enabled and not panel().content.confirmation.blocked_reason,
+    "The busy reason remained after the blocking job was cleared")
+  click(panel().content.confirmation.actions.cancel)
+  log("REGENERATE_CHUNK_TEST: disabled confirmation prominently explains all nine player-entity skips and busy jobs; valid selections remain enabled")
+end
+
 local function finish()
-  log("REGENERATE_CHUNK_TESTS_PASSED")
-  script.finish_test(true)
+  if cliff_area then
+    log("REGENERATE_CHUNK_TESTS_PASSED")
+    script.finish_test(true)
+    return
+  end
+  local settings = game.surfaces.nauvis.map_gen_settings
+  settings.seed = 12345
+  settings.cliff_settings.richness = 4
+  settings.cliff_settings.cliff_elevation_interval = 10
+  local control = settings.cliff_settings.control
+  if control and control ~= "" then settings.autoplace_controls[control] = { frequency = 4, size = 1, richness = 4 } end
+  settings.autoplace_settings.entity = {
+    treat_missing_as_default = false, settings = { ["iron-ore"] = { frequency = 0, size = 0, richness = 0 } }
+  }
+  surface = game.create_surface("native-preserved-cliffs", settings)
+  surface.request_to_generate_chunks({ 1008, 1008 }, 4)
+  surface.force_generate_chunk_requests()
+  local first = assert(surface.find_entities_filtered({ type = "cliff", area = { { 960, 960 }, { 1056, 1056 } }, limit = 1 })[1])
+  local x, y = math.floor(first.position.x / 32) * 32, math.floor(first.position.y / 32) * 32
+  cliff_area = { left_top = { x = x, y = y }, right_bottom = { x = x + 160, y = y + 32 } }
+  cliff_context = { left_top = { x = x - 32, y = y - 32 }, right_bottom = { x = x + 192, y = y + 64 } }
+  local center = { x = x + 80, y = y + 16 }
+  surface.request_to_generate_chunks(center, 4)
+  surface.force_generate_chunk_requests()
+  cliff_reference = game.create_surface("expected-preserved-cliffs", settings)
+  cliff_reference.request_to_generate_chunks(center, 4)
+  cliff_reference.force_generate_chunk_requests()
+  local initial = cliff_snapshot(surface)
+  for position, wanted in pairs(cliff_snapshot(cliff_reference)) do
+    local actual = assert(initial[position], "The native cliff reference differs before regeneration")
+    assert(actual.name == wanted.name and actual.orientation == wanted.orientation,
+      "The native cliff reference has different initial end caps")
+  end
+  local original = {}
+  for _, entity in pairs(surface.find_entities_filtered({ type = "cliff", area = cliff_area })) do
+    if entity.valid and entity.position.x >= x and entity.position.x < x + 160
+      and entity.position.y >= y and entity.position.y < y + 32 then
+      original[#original + 1] = { position = entity.position, box = entity.bounding_box }
+    end
+  end
+  for _, entity in pairs(surface.find_entities_filtered({ type = "cliff", area = cliff_area })) do
+    if entity.valid and entity.position.x >= x and entity.position.x < x + 160
+      and entity.position.y >= y and entity.position.y < y + 32 then
+      assert(entity.destroy({ do_cliff_correction = false }))
+    end
+  end
+  for _, saved in ipairs(original) do
+    local box = saved.box
+    local position = { x = (box.left_top.x + box.right_bottom.x) / 2, y = (box.left_top.y + box.right_bottom.y) / 2 }
+    if position.x < x + 28 and position.x > x + 2 and position.y > y + 3 and position.y < y + 29
+      and surface.can_place_entity({ name = "steel-chest", position = position, force = player.force }) then
+      cliff_building = assert(surface.create_entity({ name = "steel-chest", position = position, force = player.force }))
+      break
+    end
+  end
+  assert(cliff_building, "No building fixture in the first cliff chunk")
+  cliff_building.insert({ name = "iron-plate", count = 100 })
+  cliff_paving = {}
+  for _, saved in ipairs(original) do
+    local box = saved.box
+    local position = { x = math.floor((box.left_top.x + box.right_bottom.x) / 2),
+      y = math.floor((box.left_top.y + box.right_bottom.y) / 2) }
+    if position.x > x + 130 and position.x < x + 156 and position.y > y + 3 and position.y < y + 28 then
+      cliff_paving[1] = position
+      surface.set_tiles({ { name = "concrete", position = position } }, false, false, false)
+      break
+    end
+  end
+  assert(#cliff_paving > 0, "No paving fixture in the second cliff batch")
+  local current = cliff_snapshot(surface)
+  for _, entity in pairs(cliff_reference.find_entities_filtered({ area = cliff_context, type = "cliff" })) do
+    if entity.valid then
+      local position = entity.position
+      if position.x >= cliff_context.left_top.x and position.x < cliff_context.right_bottom.x
+        and position.y >= cliff_context.left_top.y and position.y < cliff_context.right_bottom.y
+        and (position.x < x or position.x >= x + 160 or position.y < y or position.y >= y + 32)
+        and not current[tile_key(position)] then assert(entity.destroy({ do_cliff_correction = true })) end
+    end
+  end
+  while true do
+    local removed = 0
+    for _, entity in pairs(cliff_reference.find_entities_filtered({ area = cliff_area, type = "cliff" })) do
+      if entity.valid and entity.position.x >= x and entity.position.x < x + 160
+        and entity.position.y >= y and entity.position.y < y + 32 then
+        local blocked = #surface.find_entities_filtered({ area = entity.bounding_box, force = player.force }) > 0
+        for _, position in ipairs(cliff_paving) do
+          for _, candidate in pairs(cliff_reference.find_entities_filtered({
+            area = { { position.x, position.y }, { position.x + 1, position.y + 1 } }, type = "cliff"
+          })) do
+            if candidate == entity then blocked = true end
+          end
+        end
+        if blocked then assert(entity.destroy({ do_cliff_correction = true })); removed = removed + 1 end
+      end
+    end
+    if removed == 0 then break end
+  end
+  cliff_terrain = tile_snapshot(cliff_area)
+  player.set_controller({ type = defines.controllers.remote, surface = surface, position = center })
+  dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+  click(panel().reset_options)
+  option("preserve", true)
+  option("resources", false)
+  select(cliff_area)
+  confirm()
+  phase, ticks = "native-cliffs", game.tick
 end
 
 script.on_event(defines.events.on_tick, function()
   if not player then
     remote.call("regenerate-chunk-tests", "unit_tests")
-    log("REGENERATE_CHUNK_TEST: half-open/negative boundaries, partial overlap and exact 5,120-chunk limit passed")
+    log("REGENERATE_CHUNK_TEST: half-open/negative boundaries, partial overlap and exact 12,288-chunk limit passed")
     player = assert(game.get_player(1))
     player.admin = true
     local settings = {
@@ -195,18 +840,40 @@ script.on_event(defines.events.on_tick, function()
     dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
     assert(player.cursor_stack.valid_for_read and player.cursor_stack.name == TOOL,
       "Toolbar shortcut did not equip the selection tool")
-    assert(panel().content.enemies.state and panel().content.protect.state and panel().content.confirm_action.state
-      and not panel().content.preserve_tiles.state and panel().content.preserve_tiles.enabled
-      and panel().content.preserve.visible and panel().content.preserve_tiles.visible
-      and not panel().content.refill.state and not panel().content.refill.visible,
-      "Generation and protection defaults are incorrect")
+    assert_checked_defaults()
+    assert_skip_modes(false, true)
+    assert(panel().content.preserve_creep.style.left_margin == panel().content.enemies.style.left_margin,
+      "Biter creep is still indented")
+    assert(tonumber(panel().content.status.caption[2]) == 12288, "The pane does not show the exact 12,288-chunk limit")
+    local disabled_chunk_mode = panel().content.protect
+    disabled_chunk_mode.state = true
+    dispatch(defines.events.on_gui_checked_state_changed, { element = disabled_chunk_mode })
+    assert_skip_modes(false, true)
+    option("preserve", false)
     option("refill", true)
-    assert(not panel().content.refill.state, "A hidden refill option changed the default state")
-    remote.call("regenerate-chunk-tests", "legacy_preservation", player.index)
+    assert(not panel().content.refill.state, "A hidden refill option bypassed its dependencies")
+    option("enemies", false)
+    option("confirm", false)
     dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
-    assert(panel().content.preserve.state and panel().content.protect.state and panel().content.protect.enabled
-      and not panel().content.preserve_tiles.state, "Upgrading old settings discarded safe entity preservation")
+    assert(not panel().content.preserve.state and not panel().content.protect.state
+      and not panel().content.refill.state and not panel().content.enemies.state
+      and not panel().content.confirm_action.state, "Reopening the pane overwrote saved unchecked choices")
+    remote.call("regenerate-chunk-tests", "legacy_preservation", player.index, true, nil, false)
+    dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+    assert_skip_modes(false, true)
+    assert(panel().content.preserve_creep.state and panel().content.refill.state and panel().content.preserve_scorch.state,
+      "Upgrading old settings discarded preservation defaults")
+    remote.call("regenerate-chunk-tests", "legacy_preservation", player.index, false, true, true)
+    dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+    assert_skip_modes(false, true)
+    remote.call("regenerate-chunk-tests", "legacy_preservation", player.index, false, false, true)
+    dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+    assert_skip_modes(true, false)
+    remote.call("regenerate-chunk-tests", "legacy_preservation", player.index, false, false, false)
+    dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+    assert_skip_modes(false, false)
     click(panel().reset_options)
+    assert_checked_defaults()
     assert(panel().titlebar.tool.type == "sprite-button" and panel().titlebar.tool.sprite == "item/" .. TOOL,
       "The pane tool button does not use the regeneration icon")
     assert(panel().content.children[1] == panel().content.enemies and not panel().content.generation_heading,
@@ -214,11 +881,7 @@ script.on_event(defines.events.on_tick, function()
     assert(panel().children[#panel().children] == panel().reset_options
       and panel().reset_options.caption[1] == "rct.reset-options",
       "Reset options is not the bottom button in the pane")
-    assert(panel().content.protect.get_index_in_parent() < panel().content.preserve.get_index_in_parent()
-      and panel().content.preserve.get_index_in_parent() < panel().content.preserve_tiles.get_index_in_parent()
-      and panel().content.preserve.style.left_margin > 0
-      and panel().content.preserve_tiles.style.left_margin == panel().content.preserve.style.left_margin,
-      "The two preservation controls are not equally indented beneath chunk protection")
+    assert_skip_modes(false, true)
     for _, name in ipairs({ "enemies", "trees", "rocks", "cliffs", "resources", "decoratives", "other" }) do
       assert(panel().content[name].type == "checkbox" and #panel().content[name].children == 0,
         "Generation controls still contain an accordion or entity listing")
@@ -229,34 +892,42 @@ script.on_event(defines.events.on_tick, function()
     click(foreign)
     assert(panel().content.trees.state, "A foreign GUI event changed tool options")
     foreign.destroy()
+    select({ left_top = { x = 1280, y = 1280 }, right_bottom = { x = 1312, y = 1312 } })
+    assert_blocked_confirmation("rct.confirm-no-eligible", 0, 0, 1)
+    assert(panel().content.confirmation.blocked_hint.caption[1] == "rct.confirm-ungenerated-hint",
+      "Ungenerated-chunk confirmation does not explain selecting generated chunks")
+    click(panel().content.confirmation.actions.cancel)
+    option("protect", true)
+    assert_skip_modes(true, false)
+    local disabled_tile_mode = panel().content.preserve
+    disabled_tile_mode.state = true
+    dispatch(defines.events.on_gui_checked_state_changed, { element = disabled_tile_mode })
+    assert_skip_modes(true, false)
     chest = assert(surface.create_entity({ name = "steel-chest", position = { 132, 152 }, force = player.force }))
     select()
     local preview = assert(remote.call("regenerate-chunk-tests", "pending", player.index))
     assert(preview.count == 0 and preview.skipped.structures == 1,
-      "Full reset did not protect player structures by default")
+      "Full reset did not protect player structures")
+    assert_blocked_confirmation("rct.confirm-no-eligible", 0, 1, 0)
     click(panel().content.confirmation.actions.cancel)
     assert(chest.valid and not remote.call("regenerate-chunk-tests", "job"), "Cancel destroyed a structure")
     option("preserve", true)
-    option("preserve_tiles", true)
+    assert_skip_modes(false, true)
     assert(panel().content.refill.visible and panel().content.refill.enabled, "Preservation did not expose resource refill")
     option("refill", true)
-    assert(panel().content.protect.enabled, "Preservation disabled the protection control")
-    option("protect", false)
-    assert(not panel().content.preserve.state and not panel().content.preserve_tiles.state
-      and not panel().content.preserve.enabled and not panel().content.preserve_tiles.enabled
-      and not panel().content.preserve.visible and not panel().content.preserve_tiles.visible
-      and not panel().content.refill.visible and not panel().content.refill.state,
-      "Unchecking protection did not clear, hide and disable both preservation options")
-    option("preserve_tiles", true)
-    option("preserve", true)
-    assert(not panel().content.preserve.state and not panel().content.preserve_tiles.state,
-      "A disabled preservation control changed its setting")
+    assert(not panel().content.protect.enabled, "Tile skipping did not disable the opposing chunk mode")
     option("protect", true)
-    assert(panel().content.preserve.visible and panel().content.preserve_tiles.visible
-      and panel().content.preserve.enabled and panel().content.preserve_tiles.enabled
-      and not panel().content.preserve.state and not panel().content.preserve_tiles.state
-      and not panel().content.refill.state and not panel().content.refill.visible,
-      "Re-enabling protection did not show both preservation options unchecked")
+    assert_skip_modes(true, false)
+    assert(not panel().content.refill.visible and not panel().content.refill.state,
+      "Whole-chunk skipping did not clear and hide refill")
+    assert(panel().content.preserve_creep.enabled and panel().content.preserve_creep.visible
+      and panel().content.preserve_creep.state, "Structure protection incorrectly disabled creep preservation")
+    option("protect", false)
+    assert_skip_modes(false, false)
+    option("preserve", true)
+    assert_skip_modes(false, true)
+    option("protect", true)
+    assert_skip_modes(true, false)
     select()
     preview = assert(remote.call("regenerate-chunk-tests", "pending", player.index))
     assert(preview.count == 0 and preview.skipped.structures == 1,
@@ -266,6 +937,9 @@ script.on_event(defines.events.on_tick, function()
     select()
     preview = assert(remote.call("regenerate-chunk-tests", "pending", player.index))
     assert(preview.count == 0 and preview.skipped.players == 1, "Override allowed a character chunk to be erased")
+    assert_blocked_confirmation("rct.confirm-no-eligible", 1, 0, 0)
+    assert(panel().content.confirmation.blocked_hint.caption[1] == "rct.confirm-players-hint",
+      "Player-protected confirmation does not explain moving the physical character")
     option("confirm", false)
     select()
     assert(not remote.call("regenerate-chunk-tests", "job") and not panel().content.confirmation
@@ -289,6 +963,7 @@ script.on_event(defines.events.on_tick, function()
     for _, name in ipairs({ "enemies", "trees", "rocks", "cliffs", "resources", "decoratives", "other" }) do
       option(name, false)
     end
+    option("preserve_creep", false)
     local tiles = {}
     for x = 128, 159 do
       for y = 128, 159 do tiles[#tiles + 1] = { name = "concrete", position = { x, y } } end
@@ -301,17 +976,58 @@ script.on_event(defines.events.on_tick, function()
     return
   end
 
+  if phase == "miner-warmup" or phase == "miner-after-reset" then
+    harvest_miner()
+    if game.tick - ticks < 240 then return end
+    if phase == "miner-warmup" then
+      assert(operating_harvested > 0 and operating_drill.mining_target == operating_target
+        and operating_drill.drop_target == operating_belt, "The powered drill was not producing into its belt before regeneration")
+      select()
+      confirm()
+      phase, ticks = "miner-reset", game.tick
+    else
+      assert(operating_harvested > 0 and operating_drill.valid and operating_belt.valid
+        and operating_drill.mining_target and operating_drill.drop_target == operating_belt,
+        "A preserved drill stopped producing after regeneration despite an empty output belt")
+      assert(operating_drill.direction == defines.direction.north and operating_belt.direction == defines.direction.north,
+        "Reconnecting the drill changed its direction or its belt")
+      log("REGENERATE_CHUNK_TEST: preserved powered mining drill reconnects to regenerated resources and continues output to an empty belt without rebuilding")
+      start_rail_test()
+    end
+    return
+  end
+
   assert(game.tick - ticks < 120, "Regeneration test job did not finish")
   local job = remote.call("regenerate-chunk-tests", "job")
   if job then
-    if job.reference then
-      assert(player.force.get_surface_hidden(game.surfaces[job.reference]), "The temporary refill surface is visible")
+    if phase == "rail-regenerated" and job.phase == "finish" and not rail_soft_added then
+      local position = protected_rail.position
+      surface.create_decoratives({ check_collision = false, decoratives = {
+        { name = "rct-test-rail-rock", position = position, amount = 1 },
+        { name = "rct-test-rail-rock", position = { x = position.x + 1, y = position.y }, amount = 1 },
+        { name = "rct-test-rail-grass", position = position, amount = 2 },
+        { name = "rct-test-rail-rock", position = { 156, 156 }, amount = 1 }
+      } })
+      assert(surface.create_entity({ name = "rct-test-rock", position = position, force = "neutral",
+        enable_tree_removal = false, enable_cliff_removal = false }))
+      local hard = #surface.find_decoratives_filtered({ area = protected_rail.bounding_box, name = "rct-test-rail-rock" })
+      local rocks = surface.count_entities_filtered({ area = protected_rail.bounding_box, name = "rct-test-rock" })
+      assert(hard >= 2 and rocks > 0, "The generation-stage fixture did not create rail overlaps")
+      rail_soft_added = true
+    end
+    if phase == "player-skipped-preview" and panel().content.status.caption[1] == "rct.progress" then
+      assert_player_skip_summary(4, 3, 1)
+      player_skip_progress = true
+    end
+    for _, index in ipairs({ job.reference, job.cliff_reference }) do
+      if index then assert(player.force.get_surface_hidden(game.surfaces[index]), "A temporary reference surface is visible") end
     end
     return
   end
   for _, candidate in pairs(game.surfaces) do
-    assert(not candidate.name:find("regenerate-chunk-tool-refill-reference-", 1, true),
-      "A temporary refill surface remained after completion")
+    assert(not candidate.name:find("regenerate-chunk-tool-refill-reference-", 1, true)
+      and not candidate.name:find("regenerate-chunk-tool-cliff-reference-", 1, true),
+      "A temporary reference surface remained after completion")
   end
   assert(panel().content.status.caption[1] == "rct.completed"
     and tonumber(panel().content.status.caption[5]) == expected_failures,
@@ -323,19 +1039,13 @@ script.on_event(defines.events.on_tick, function()
     for name, count in pairs(counts()) do assert(count == 0, "An excluded category was generated: " .. name) end
     assert(surface.count_entities_filtered({ force = "enemy", type = { "unit", "spider-unit" } }) == 0,
       "Mobile enemies escaped or survived generation while Enemies was unchecked")
-    assert(#surface.find_decoratives_filtered({ area = selected_area }) == 0, "Excluded decoratives remain")
+    assert(#owned_decoratives(selected_area) == 0, "Excluded decoratives remain in the selected chunk")
     assert(player.force.is_chunk_charted(surface, selected_chunk), "The regenerated chunk was not chart-refreshed")
     assert_neighbor()
     log("REGENERATE_CHUNK_TEST: full reset restores real generated terrain, filters natural categories and refreshes the chart")
     click(panel().reset_options)
-    assert(panel().content.confirm_action.state and panel().content.protect.state and not panel().content.preserve.state
-      and not panel().content.preserve_tiles.state and panel().content.preserve_tiles.enabled and panel().content.preserve.enabled
-      and panel().content.preserve.visible and panel().content.preserve_tiles.visible
-      and not panel().content.refill.visible and not panel().content.refill.state,
-      "Reset options did not restore the safety defaults")
-    for _, name in ipairs({ "enemies", "trees", "rocks", "cliffs", "resources", "decoratives", "other" }) do
-      assert(panel().content[name].state, "Reset options did not re-enable " .. name)
-    end
+    assert_checked_defaults()
+    log("REGENERATE_CHUNK_TEST: mutually exclusive, equally aligned skip modes merge player entity/tile preservation and migrate saved choices safely")
     assert(not remote.call("regenerate-chunk-tests", "job"), "Reset options started an unexpected regeneration")
     select()
     assert(not remote.call("regenerate-chunk-tests", "job") and panel().content.confirmation,
@@ -346,16 +1056,18 @@ script.on_event(defines.events.on_tick, function()
     for name, count in pairs(counts()) do assert(count > 0, "Natural regeneration did not restore " .. name) end
     assert_neighbor()
     add_player_tiles()
-    option("preserve_tiles", true)
+    option("preserve", true)
+    option("refill", false)
     select()
     confirm()
     phase, ticks = "player-tiles-full", game.tick
   elseif phase == "player-tiles-full" then
     assert_player_tiles()
     assert_neighbor()
-    log("REGENERATE_CHUNK_TEST: full resets keep existing ore under player tiles while excluding new natural growth and decoratives")
+    log("REGENERATE_CHUNK_TEST: tile-skipping keeps existing ore under player tiles while excluding new natural growth and decoratives")
     click(panel().reset_options)
-    assert(not panel().content.preserve_tiles.state, "Reset options did not clear tile preservation")
+    assert_checked_defaults()
+    option("preserve", false)
     select()
     confirm()
     phase, ticks = "player-tiles-off", game.tick
@@ -378,7 +1090,6 @@ script.on_event(defines.events.on_tick, function()
     surface.set_tiles({ { name = "stone-path", position = position } }, false, false, false)
     remember_tile(position)
     option("preserve", true)
-    option("preserve_tiles", true)
     option("enemies", false)
     select()
     confirm()
@@ -439,7 +1150,6 @@ script.on_event(defines.events.on_tick, function()
     covered_amounts = { ore = covered_ore.amount, oil = covered_oil.amount }
     player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 100, 100 } })
     dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
-    option("preserve_tiles", false)
     select()
     confirm()
     phase, ticks = "covered-resources", game.tick
@@ -453,7 +1163,7 @@ script.on_event(defines.events.on_tick, function()
       { name = "concrete", position = { x = math.floor(covered_ore.position.x), y = math.floor(covered_ore.position.y) } },
       { name = "concrete", position = { x = math.floor(covered_oil.position.x), y = math.floor(covered_oil.position.y) } }
     }, false, false, false)
-    option("preserve_tiles", true)
+    option("preserve", true)
     select()
     confirm()
     phase, ticks = "covered-resources-tiles", game.tick
@@ -483,7 +1193,7 @@ script.on_event(defines.events.on_tick, function()
     assert(covered_ore.amount == fresh_amounts.ore and covered_oil.amount == fresh_amounts.oil,
       "Depleted finite/infinite deposits were not restored to their respective fresh/initial amounts")
     assert(drill.valid and pumpjack.valid, "Refill rebuilt or damaged preserved mining buildings")
-    log("REGENERATE_CHUNK_TEST: opt-in refill restores exact finite/infinite amounts and never reduces richer deposits")
+    log("REGENERATE_CHUNK_TEST: checked refill restores exact finite/infinite amounts and never reduces richer deposits")
     option("resources", false)
     assert(not panel().content.refill.state and not panel().content.refill.enabled,
       "Disabling resources did not clear and disable refill")
@@ -499,7 +1209,6 @@ script.on_event(defines.events.on_tick, function()
     pumpjack.destroy()
     option("resources", true)
     option("preserve", false)
-    option("preserve_tiles", false)
     select()
     confirm()
     phase, ticks = "tile-only-setup", game.tick
@@ -532,17 +1241,17 @@ script.on_event(defines.events.on_tick, function()
       { name = "concrete", position = { x = math.floor(vanished_resource_position.x), y = math.floor(vanished_resource_position.y) } },
       { name = "stone-path", position = { x = math.floor(vanished_oil_position.x), y = math.floor(vanished_oil_position.y) } }
     }, false, false, false)
-    option("preserve_tiles", true)
-    assert(not panel().content.preserve.state and panel().content.refill.visible and panel().content.refill.enabled
-      and not panel().content.refill.state, "Tile-only preservation did not expose default-off refill")
+    option("preserve", true)
+    assert(panel().content.preserve.state and panel().content.refill.visible and panel().content.refill.enabled
+      and not panel().content.refill.state, "Merged tile skipping did not retain the unchecked refill setting")
     select()
     confirm()
     phase, ticks = "tile-only-resources", game.tick
   elseif phase == "tile-only-resources" then
     covered_ore = assert(surface.find_entities_filtered({ name = "rct-test-ore", position = tiled_resource_positions.ore, radius = 0.01 })[1],
-      "A tile-only full reset erased existing ore")
+      "Tile skipping erased existing ore without a building")
     covered_oil = assert(surface.find_entities_filtered({ name = "rct-test-oil", position = tiled_resource_positions.oil, radius = 0.01 })[1],
-      "A tile-only full reset erased existing oil")
+      "Tile skipping erased existing oil without a building")
     assert(covered_ore.amount == tiled_resource_amounts.ore and covered_oil.amount == tiled_resource_amounts.oil
       and covered_oil.initial_amount == tiled_resource_amounts.initial_oil,
       "Tile-only preservation changed remaining or initial resource amounts")
@@ -560,7 +1269,7 @@ script.on_event(defines.events.on_tick, function()
     covered_ore = assert(surface.find_entities_filtered({ name = "rct-test-ore", position = tiled_resource_positions.ore, radius = 0.01 })[1])
     covered_oil = assert(surface.find_entities_filtered({ name = "rct-test-oil", position = tiled_resource_positions.oil, radius = 0.01 })[1])
     assert(covered_ore.amount == fresh_amounts.ore and covered_oil.amount == tiled_resource_amounts.initial_oil,
-      "Tile-only full-reset refill did not restore exact finite/infinite amounts")
+      "Tile-skipping refill did not restore exact finite/infinite amounts")
     local exhausted = assert(surface.find_entities_filtered({
       name = "rct-test-ore", position = vanished_resource_position, radius = 0.01
     })[1], "Refill did not restore an already-vanished deposit on paving")
@@ -570,7 +1279,7 @@ script.on_event(defines.events.on_tick, function()
     })[1], "Refill did not restore exhausted oil on paving")
     assert(exhausted_oil.amount == math.max(vanished_oil_amount, vanished_oil_initial)
       and exhausted_oil.initial_amount == vanished_oil_initial, "Restored exhausted oil has the wrong amounts")
-    log("REGENERATE_CHUNK_TEST: tile-only ore and oil retain remaining amounts by default and refill only when requested")
+    log("REGENERATE_CHUNK_TEST: tile-only ore and oil retain remaining amounts with refill off and refill when checked")
     local settings = surface.map_gen_settings
     settings.property_expression_names = settings.property_expression_names or {}
     settings.property_expression_names["entity:rct-test-ore:richness"] = "rct-test-no-richness"
@@ -599,7 +1308,7 @@ script.on_event(defines.events.on_tick, function()
       and surface.get_tile(tiled_resource_positions.oil).name == "stone-path",
       "Disabling resources altered preserved paving")
     option("resources", true)
-    option("preserve_tiles", false)
+    option("protect", true)
     assert(not panel().content.refill.visible and not panel().content.refill.state,
       "Disabling the last preservation option did not clear and hide refill")
     select()
@@ -608,6 +1317,8 @@ script.on_event(defines.events.on_tick, function()
     phase, ticks = "recheck", game.tick
   elseif phase == "recheck" then
     assert(chest.valid, "A newly built structure was not protected at execution time")
+    assert(tonumber(panel().content.status.caption[4]) == 1 and tonumber(panel().content.status.caption[8]) == 0,
+      "A structure skip was incorrectly reported as a player skip")
     log("REGENERATE_CHUNK_TEST: protection is rechecked after confirmation; unselected chunks remain untouched")
     local settings = game.surfaces.nauvis.map_gen_settings
     settings.seed = 731
@@ -697,7 +1408,7 @@ script.on_event(defines.events.on_tick, function()
     surface = uranium_surface
     player.set_controller({ type = defines.controllers.remote, surface = surface, position = uranium_kept.position })
     dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
-    option("preserve_tiles", true)
+    option("preserve", true)
     option("refill", false)
     select(uranium_area)
     confirm()
@@ -719,7 +1430,7 @@ script.on_event(defines.events.on_tick, function()
       "Native uranium did not return to exact fresh generator amounts")
     assert(uranium_pipe.valid and surface.get_tile(uranium_missing).name == "refined-concrete",
       "Restoring uranium destroyed a player pipe or paving")
-    assert(#surface.find_decoratives_filtered({ area = uranium_area }) == 0,
+    assert(#owned_decoratives(uranium_area) == 0,
       "Restoring exhausted resources regenerated decoratives on paving")
     for _, entity in pairs(surface.find_entities_filtered({ force = "neutral", area = uranium_area })) do
       if entity.position.x >= uranium_area.left_top.x and entity.position.x < uranium_area.right_bottom.x
@@ -749,7 +1460,6 @@ script.on_event(defines.events.on_tick, function()
       player.set_controller({ type = defines.controllers.remote, surface = surface, position = nest.position })
       dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
       option("preserve", false)
-      option("preserve_tiles", false)
       assert(panel().content.enemies, "The native Gleba options did not open")
       select(gleba_area)
       confirm()
@@ -772,6 +1482,251 @@ script.on_event(defines.events.on_tick, function()
       { math.floor(gleba_area.left_top.x / 32), math.floor(gleba_area.left_top.y / 32) }),
       "Gleba regeneration did not refresh the player's map")
     log("REGENERATE_CHUNK_TEST: native Gleba regeneration excludes nests and pentapods in both modes")
+    finish()
+  elseif phase == "native-cliffs" then
+    assert(assert_cliffs() > 0 and tonumber(panel().content.status.caption[6]) > 0,
+      "Entity preservation did not restore missing native cliffs")
+    log("REGENERATE_CHUNK_TEST: five cliff chunks across two batches preserve buildings/paving and exactly match native end caps")
+    select(cliff_area)
+    confirm()
+    phase, ticks = "native-cliffs-repeat", game.tick
+  elseif phase == "native-cliffs-repeat" then
+    assert_cliffs()
+    assert(tonumber(panel().content.status.caption[6]) == 0, "Repeated cliff restoration created duplicate pieces")
+    option("cliffs", false)
+    for _, entity in pairs(cliff_reference.find_entities_filtered({ area = cliff_area, type = "cliff" })) do
+      if entity.valid and entity.position.x >= cliff_area.left_top.x and entity.position.x < cliff_area.right_bottom.x
+        and entity.position.y >= cliff_area.left_top.y and entity.position.y < cliff_area.right_bottom.y then
+        assert(entity.destroy({ do_cliff_correction = true }))
+      end
+    end
+    select(cliff_area)
+    confirm()
+    assert(not remote.call("regenerate-chunk-tests", "job").reference, "Cliffs-off/refill-off unexpectedly creates a reference")
+    phase, ticks = "native-cliffs-disabled", game.tick
+  elseif phase == "native-cliffs-disabled" then
+    assert_cliffs()
+    for _, entity in pairs(surface.find_entities_filtered({ area = cliff_area, type = "cliff" })) do
+      assert(entity.position.x < cliff_area.left_top.x or entity.position.x >= cliff_area.right_bottom.x
+        or entity.position.y < cliff_area.left_top.y or entity.position.y >= cliff_area.right_bottom.y,
+        "An excluded cliff remains in the selected chunks")
+    end
+    log("REGENERATE_CHUNK_TEST: repeated cliff restoration is idempotent; disabled cliffs use correct native neighboring end caps")
+    start_water_resources()
+  elseif phase == "water-entities" then
+    assert_water_resources(true)
+    add_water_resource_artifacts()
+    water_supported_amount = 100
+    option("refill", true)
+    select()
+    confirm()
+    phase, ticks = "water-refill", game.tick
+  elseif phase == "water-refill" then
+    assert_water_resources(true)
+    option("preserve", true)
+    select()
+    confirm()
+    phase, ticks = "water-both", game.tick
+  elseif phase == "water-both" then
+    assert_water_resources(true)
+    for _, building in ipairs(water_buildings) do assert(building.destroy()) end
+    add_water_resource_artifacts()
+    option("preserve", true)
+    select()
+    confirm()
+    phase, ticks = "water-tiles", game.tick
+  elseif phase == "water-tiles" then
+    assert_water_resources(false)
+    log("REGENERATE_CHUNK_TEST: native water occlusion wins over landfill/buildings, refill and tile-only preservation; inventories and tile layers remain intact")
+    start_creep_tests()
+  elseif phase == "creep-broader-cleared" then
+    assert_creep({})
+    assert(#owned_decoratives(creep_area, { "light-mud-decal", "dark-mud-decal" }) > 0
+      and #owned_decoratives(creep_area, "rct-test-decoration") > 0,
+      "Creep exclusion removed unrelated mud or grass decoratives")
+    log("REGENERATE_CHUNK_TEST: unchecked creep with enemies off removes nest-area plants/stumps and mushroom/lichen decals but keeps ordinary mud")
+    add_creep()
+    option("preserve_creep", true)
+    select(creep_area)
+    confirm()
+    phase, ticks = "creep-kept", game.tick
+  elseif phase == "creep-kept" then
+    assert_creep(creep_expected)
+    assert(#owned_decoratives(creep_area, "rct-test-decoration") > 0,
+      "Creep preservation removed unrelated decoratives")
+    log("REGENERATE_CHUNK_TEST: creep preservation across two batches keeps exact positions/amounts without new creep or neighbor changes")
+    option("preserve_creep", false)
+    option("enemies", true)
+    select(creep_area)
+    confirm()
+    phase, ticks = "creep-cleared", game.tick
+  elseif phase == "creep-cleared" then
+    assert_creep({})
+    assert(surface.count_entities_filtered({ area = creep_area, type = "unit-spawner" }) > 0
+      and #owned_decoratives(creep_area, "rct-test-decoration") > 0,
+      "Creep exclusion incorrectly removed enabled enemies or unrelated decoratives")
+    add_creep()
+    surface.set_tiles({ { name = "concrete", position = { 130, 130 } } }, false, false, false)
+    creep_building = assert(surface.create_entity({ name = "steel-chest", position = { 200, 144 }, force = player.force }))
+    creep_building.insert({ name = "iron-plate", count = 50 })
+    option("preserve", true)
+    option("decoratives", false)
+    option("enemies", false)
+    option("preserve_creep", true)
+    select(creep_area)
+    confirm()
+    phase, ticks = "creep-entities", game.tick
+  elseif phase == "creep-entities" then
+    assert_creep(creep_expected)
+    assert(#owned_decoratives(creep_area, "rct-test-decoration") == 0,
+      "Preserve biter creep restored unrelated excluded decoratives")
+    assert(creep_building.valid and creep_building.get_item_count("iron-plate") == 50
+      and surface.get_tile(130, 130).name == "concrete", "Creep preservation changed a player building or tile")
+    log("REGENERATE_CHUNK_TEST: creep exclusion is independent of enemies; in-place preservation retains existing creep over protected tiles while other decoratives stay excluded")
+    local settings = surface.map_gen_settings
+    settings.autoplace_settings.decorative = { treat_missing_as_default = false,
+      settings = { ["enemy-decal"] = {}, ["enemy-decal-transparent"] = {}, ["worms-decal"] = {} } }
+    surface.map_gen_settings = settings
+    option("decoratives", true)
+    select(creep_area)
+    confirm()
+    phase, ticks = "creep-settings", game.tick
+  elseif phase == "creep-settings" then
+    assert_creep(creep_expected)
+    assert(#owned_decoratives(creep_area, "rct-test-decoration") == 0,
+      "Creep handling ignored the surface's decorative generation settings")
+    start_player_skip_tests()
+  elseif phase == "player-skipped-preview" then
+    assert_player_skip_summary(4, 3, 1)
+    assert(tonumber(panel().content.status.caption[2]) == 1 and player_skip_progress,
+      "Progress or completion did not distinguish the regenerated chunk from preview skips")
+    player.set_controller({ type = defines.controllers.remote, surface = surface, position = { 176, 144 } })
+    assert(player.physical_surface == surface and player.physical_position.x < 160,
+      "The remote-view fixture did not leave the player's physical character in the protected chunk")
+    option("confirm", false)
+    select({ left_top = selected_area.left_top, right_bottom = { x = 224, y = 160 } })
+    assert(remote.call("regenerate-chunk-tests", "job") and not panel().content.confirmation,
+      "Confirmation-off did not start the mixed-skip job directly")
+    phase, ticks = "player-skipped-immediate", game.tick
+  elseif phase == "player-skipped-immediate" then
+    assert_player_skip_summary(3, 2, 1)
+    assert(tonumber(panel().content.status.caption[2]) == 1, "Confirmation-off counted a protected chunk as regenerated")
+    assert(player_skip_character.teleport({ 208, 148 }, surface))
+    option("confirm", true)
+    select({ left_top = selected_area.left_top, right_bottom = { x = 192, y = 160 } })
+    local preview = assert(remote.call("regenerate-chunk-tests", "pending", player.index))
+    assert(preview.count == 2 and preview.skipped.players == 0,
+      "The runtime player-skip fixture was already protected at selection time")
+    confirm()
+    assert(player_skip_character.teleport({ 132, 140 }, surface))
+    phase, ticks = "player-skipped-runtime", game.tick
+  elseif phase == "player-skipped-runtime" then
+    assert_player_skip_summary(2, 1, 1)
+    assert(tonumber(panel().content.status.caption[2]) == 1, "A player entering after confirmation was counted as processed")
+    log("REGENERATE_CHUNK_TEST: final/progress counts include preview player/structure/ungenerated skips and runtime physical-player skips, including remote view and confirmation-off")
+    start_nuclear_tests()
+  elseif phase == "nuclear-full-kept" then
+    nuclear_mark = assert(surface.find_entities_filtered({
+      name = "huge-scorchmark", position = { 136, 136 }, radius = 0.01
+    })[1], "A full reset lost an existing nuclear scorch mark")
+    assert(not nuclear_mark.corpse_expires, "A restored nuclear scorch mark lost its fade setting")
+    for _, position in ipairs(nuclear_tiles) do
+      assert(surface.get_tile(position).name == "nuclear-ground", "A full reset erased existing nuclear terrain")
+    end
+    assert_nuclear_decoratives(selected_area, nuclear_expected_decoratives)
+    assert_nuclear_neighbor()
+    assert(surface.count_entities_filtered({ area = selected_area, name = "rct-test-remnant" }) == 0
+      and #owned_decoratives(selected_area, "rct-test-decoration") == 0,
+      "Scorch preservation restored unrelated excluded natural features")
+    nuclear_building = assert(surface.create_entity({ name = "steel-chest", position = { 150, 154 }, force = player.force }))
+    nuclear_building.insert({ name = "iron-plate", count = 50 })
+    nuclear_paving = { x = 148, y = 152 }
+    surface.set_tiles({ { name = "concrete", position = nuclear_paving } }, false, false, false)
+    surface.set_hidden_tile(nuclear_paving, "nuclear-ground")
+    surface.set_double_hidden_tile(nuclear_paving, "grass-1")
+    assert(nuclear_mark.valid, "The paving fixture removed the nuclear mark before regeneration")
+    ordinary_scorch = assert(surface.create_entity({ name = "small-scorchmark", position = { 154, 134 }, force = "neutral" }))
+    option("preserve", true)
+    select()
+    confirm()
+    new_nuclear_mark = assert(surface.create_entity({ name = "huge-scorchmark-tintable", position = { 154, 145 }, force = "neutral" }))
+    surface.create_decoratives({ check_collision = false,
+      decoratives = { { name = "nuclear-ground-patch", position = { 156, 156 }, amount = 4 } } })
+    phase, ticks = "nuclear-tiles-kept", game.tick
+  elseif phase == "nuclear-tiles-kept" then
+    assert(nuclear_mark.valid and not nuclear_mark.corpse_expires and ordinary_scorch.valid,
+      "In-place scorch preservation changed marks: original valid=" .. tostring(nuclear_mark.valid)
+        .. ", current nuclear count=" .. surface.count_entities_filtered({ area = selected_area, name = "huge-scorchmark" })
+        .. ", ordinary valid=" .. tostring(ordinary_scorch.valid))
+    assert(not new_nuclear_mark.valid, "Nuclear preservation retained a mark created after the operation started")
+    assert_nuclear_decoratives(selected_area, nuclear_expected_decoratives)
+    assert_nuclear_neighbor()
+    assert(surface.get_tile(nuclear_paving).name == "concrete"
+      and surface.get_tile(nuclear_paving).hidden_tile == "nuclear-ground",
+      "Combined tile skipping lost paving or existing hidden nuclear terrain")
+    option("preserve_scorch", false)
+    option("other", true)
+    option("decoratives", true)
+    select()
+    confirm()
+    phase, ticks = "nuclear-tiles-cleared", game.tick
+  elseif phase == "nuclear-tiles-cleared" then
+    assert(not nuclear_mark.valid and ordinary_scorch.valid, "Nuclear exclusion erased an unrelated scorch mark or retained nuclear marks")
+    assert_nuclear_decoratives(selected_area, {})
+    assert_nuclear_neighbor()
+    for _, position in ipairs(nuclear_tiles) do
+      assert(surface.get_tile(position).name == nuclear_natural_tiles[tile_key(position)],
+        "Clearing nuclear terrain did not restore the native generator's tile")
+    end
+    assert(nuclear_building.valid and nuclear_building.get_item_count("iron-plate") == 50
+      and surface.get_tile(nuclear_paving).name == "concrete"
+      and surface.get_tile(nuclear_paving).hidden_tile ~= "nuclear-ground"
+      and surface.get_tile(nuclear_paving).double_hidden_tile == "grass-1",
+      "Clearing nuclear residue changed a building, inventory or paving")
+    assert(surface.count_entities_filtered({ area = selected_area, name = "rct-test-remnant" }) > 0
+      and #owned_decoratives(selected_area, "rct-test-decoration") > 0,
+      "The nuclear checkbox suppressed enabled unrelated natural features")
+    assert(nuclear_building.destroy())
+    add_nuclear_residue()
+    option("preserve", false)
+    select()
+    confirm()
+    phase, ticks = "nuclear-full-cleared", game.tick
+  elseif phase == "nuclear-full-cleared" then
+    assert(not nuclear_mark.valid and surface.count_entities_filtered({ area = selected_area, name = "huge-scorchmark" }) == 0,
+      "A full reset retained excluded nuclear scorch marks")
+    assert_nuclear_decoratives(selected_area, {})
+    assert_nuclear_neighbor()
+    for _, position in ipairs(nuclear_tiles) do
+      assert(surface.get_tile(position).name == nuclear_natural_tiles[tile_key(position)], "Full reset retained nuclear terrain")
+    end
+    log("REGENERATE_CHUNK_TEST: nuclear scorch checkbox preserves or clears native entities, decals and terrain independently; buildings, paving and unselected residue remain safe")
+    start_unsafe_scorch_test()
+  elseif phase == "nuclear-unsafe-clear" then
+    assert(nuclear_building.valid and nuclear_building.get_item_count("iron-plate") == 50
+      and surface.get_tile(132, 132).name == "nuclear-ground" and tonumber(panel().content.status.caption[2]) == 0,
+      "Unsafe scorch removal put water under a preserved player building")
+    log("REGENERATE_CHUNK_TEST: unsafe nuclear-ground removal is reported once as a failed chunk, without overwriting a preserved building")
+    start_mining_test()
+  elseif phase == "miner-reset" then
+    assert(not operating_target.valid and operating_drill.valid and operating_belt.valid,
+      "The mining fixture did not replace its resource while preserving the drill and its belt")
+    operating_harvested = 0
+    phase, ticks = "miner-after-reset", game.tick
+  elseif phase == "rail-regenerated" then
+    assert(protected_rail.valid and protected_rail.direction == defines.direction.north and rail_soft_added,
+      "Regeneration changed the player rail or did not exercise rail cleanup")
+    assert(#surface.find_decoratives_filtered({ area = protected_rail.bounding_box, name = "rct-test-rail-rock" }) == 0,
+      "Regenerated hard rock decorations overlap the preserved rail")
+    assert(surface.count_entities_filtered({ area = protected_rail.bounding_box, name = "rct-test-rock" }) == 0,
+      "Regenerated natural rock entities overlap the preserved rail")
+    assert(#surface.find_decoratives_filtered({ area = protected_rail.bounding_box, name = "rct-test-rail-grass" }) > 0,
+      "Rail cleanup incorrectly removed soft grass")
+    assert(#owned_decoratives(selected_area, "rct-test-rail-rock") > 0
+      and surface.count_entities_filtered({ area = selected_area, name = "rct-test-rock" }) > 0,
+      "Rail cleanup removed natural rocks from the entire chunk")
+    log("REGENERATE_CHUNK_TEST: hard decorations and rock entities are excluded from preserved rails while soft grass and nearby rocks remain")
+    check_disabled_confirm_reasons()
     finish()
   end
 end)

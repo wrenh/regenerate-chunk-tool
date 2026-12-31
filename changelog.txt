@@ -1,4 +1,73 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.15
+Date: 2026-12-31
+  Changes:
+    - Show a prominent reason, safe guidance and a tooltip when confirmation is disabled.
+    - Explain how to regenerate around player structures when whole-chunk skipping leaves no eligible chunks.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.14
+Date: 2026-12-31
+  Bugfixes:
+    - Refresh native mining drill connections after regeneration so preserved drills continue mining without rebuilding their output belts.
+    - Clear overlapping rocks and hard decorative footprints from player buildings and rails, while keeping grass that can grow through rail paths.
+  Changes:
+    - Disable chunk skipping while tile skipping is checked, and vice versa.
+    - Re-enable both choices when the active mode is unchecked, retaining the full-reset option.
+    - Increase the selection limit to 12288 chunks, keeping batches of four.
+    - Shorten the nuclear scorch label and remove indentation from the biter creep checkbox.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.13
+Date: 2026-12-31
+  Bugfixes:
+    - Include nest-area plants, stumps, mushroom and lichen decorations in biter creep cleanup, matching Broom's native decorative set.
+  Changes:
+    - Replace the nested preservation controls with mutually exclusive chunk-skipping and tile-skipping modes.
+    - Combine player entity and tile preservation into Skip tiles with player-created entities, selected by default.
+    - Allow both skip modes to be unchecked for an explicit full reset.
+  Features:
+    - Add Preserve existing nuclear scorch marks for native scorch entities, decals and terrain, independently of other natural features.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.12
+Date: 2026-12-31
+  Bugfixes:
+    - Include chunks skipped in the preview in progress and final selected/skipped totals.
+    - Report player/character skips explicitly, including chunks protected after confirmation.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.11
+Date: 2026-12-31
+  Graphics:
+    - Use the circular-arrow tool icon as the Mod Portal thumbnail.
+  Changes:
+    - Check all options by default, including player entity/tile preservation and resource refill.
+    - Make Reset options check every option while retaining saved choices and existing option dependencies.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.10
+Date: 2026-12-31
+  Features:
+    - Add default-checked Preserve biter creep: retain existing creep without generating new creep, or uncheck to remove it.
+    - Control native biter and worm decals independently of enemies, other decoratives and player-structure protection.
+  Bugfixes:
+    - Preserve decorative amounts and neighboring creep when clearing selected chunks.
+    - Apply a final batched creep pass after all generation to remove cross-chunk creep from new nests.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.9
+Date: 2026-12-31
+  Bugfixes:
+    - Do not regenerate water-occluded resources beneath buildings on landfill or foundation.
+    - Apply native water occlusion to resource preservation and refill without changing building or tile protection.
+    - Keep deposits that the native generator legitimately places on water.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.8
+Date: 2026-12-31
+  Features:
+    - Restore missing cliffs with Preserve player entities while excluding collisions with buildings and preserved player tiles.
+    - Correct cliff end caps in isolation and safely repair affected neighboring cliff pieces.
+  Bugfixes:
+    - Use native cliff correction when removing excluded cliffs, including on preserved paving.
+    - Respect rotated cliff collision boxes instead of treating them as axis-aligned rectangles.
+  Changes:
+    - Report restored and excluded cliffs, and notify when an unsafe cliff network is skipped.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.7
 Date: 2026-12-31
   Features:

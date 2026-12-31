@@ -62,10 +62,14 @@ advance = function()
     return
   end
   local player = game.get_player(job.player_index)
-  local message = { job.done and "rct.completed" or "rct.progress", job.completed, #job.chunks, job.skipped, job.failed }
+  local message = { job.done and "rct.completed" or "rct.progress", job.completed, job.selected or #job.chunks,
+    job.skipped, job.failed, job.cliffs_restored or 0, job.cliffs_skipped or 0, job.skipped_players or 0 }
   if player then
     gui.status(player, message)
     if job.done and job.cleanup_failure then player.print({ "rct.reference-cleanup-failed", job.cleanup_failure }) end
+    if job.done and (job.cliff_skipped_chunks or 0) > 0 then
+      player.print({ "rct.cliff-restoration-skipped", job.cliff_skipped_chunks })
+    end
     if job.done then player.print(message) end
   elseif job.done then
     log("Regenerate Chunk Tool: completed job for removed player " .. job.player_index)
@@ -131,17 +135,19 @@ script.on_event(defines.events.on_gui_checked_state_changed, function(event)
   local option = event.element.tags.option
   local preferences = gui.preferences(player)
   if option and preferences.options[option] ~= nil then
-    if (option == "preserve" or option == "preserve_tiles") and not preferences.options.protect then
+    if (option == "protect" and preferences.options.preserve) or (option == "preserve" and preferences.options.protect) then
       gui.show(player)
       return
     end
-    if option == "refill" and (not preferences.options.protect or not preferences.options.resources
-      or not (preferences.options.preserve or preferences.options.preserve_tiles)) then
+    if option == "refill" and (not preferences.options.resources or not preferences.options.preserve) then
       gui.show(player)
       return
     end
     preferences.options[option] = event.element.state
-    if option == "protect" and not event.element.state then
+    if option == "preserve" then
+      preferences.options.preserve_tiles = event.element.state
+      if event.element.state then preferences.options.protect = false end
+    elseif option == "protect" and event.element.state then
       preferences.options.preserve = false
       preferences.options.preserve_tiles = false
       preferences.options.refill = false

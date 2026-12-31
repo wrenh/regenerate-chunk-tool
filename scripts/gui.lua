@@ -11,16 +11,14 @@ function M.preferences(player)
     storage.preferences[player.index] = value
   end
   if value.options.confirm == nil then value.options.confirm = true end
-  if value.options.refill == nil then value.options.refill = false end
-  if value.options.preserve_tiles == nil then
-    value.options.preserve_tiles = false
-    if value.options.preserve then value.options.protect = true end
-  end
-  if not value.options.protect then
-    value.options.preserve = false
-    value.options.preserve_tiles = false
-  end
-  if not value.options.resources or not (value.options.preserve or value.options.preserve_tiles) then
+  if value.options.refill == nil then value.options.refill = true end
+  if value.options.preserve_creep == nil then value.options.preserve_creep = true end
+  if value.options.preserve_scorch == nil then value.options.preserve_scorch = true end
+  if value.options.preserve == nil then value.options.preserve = true end
+  value.options.preserve = value.options.preserve or value.options.preserve_tiles or false
+  value.options.preserve_tiles = value.options.preserve
+  if value.options.preserve then value.options.protect = false end
+  if not value.options.resources or not value.options.preserve then
     value.options.refill = false
   end
   return value
@@ -66,29 +64,30 @@ function M.show(player)
       tooltip = { "rct." .. category .. "-tooltip" }
     })
     checkbox.style.horizontally_stretchable = true
+    if category == "enemies" then
+      content.add({ type = "checkbox", name = "preserve_creep", caption = { "rct.preserve-creep" },
+        state = preferences.options.preserve_creep, tags = { option = "preserve_creep" },
+        tooltip = { "rct.preserve-creep-tooltip" } })
+    end
   end
+  content.add({ type = "checkbox", name = "preserve_scorch", caption = { "rct.preserve-scorch" },
+    state = preferences.options.preserve_scorch, tags = { option = "preserve_scorch" },
+    tooltip = { "rct.preserve-scorch-tooltip" } })
   content.add({ type = "checkbox", name = "protect", caption = { "rct.protect" },
-    state = preferences.options.protect, tags = { option = "protect" },
+    state = preferences.options.protect, enabled = not preferences.options.preserve, tags = { option = "protect" },
     tooltip = { "rct.protect-tooltip" } })
-  local preserve = content.add({ type = "checkbox", name = "preserve", caption = { "rct.preserve" },
-    state = preferences.options.preserve, enabled = preferences.options.protect, visible = preferences.options.protect,
+  content.add({ type = "checkbox", name = "preserve", caption = { "rct.preserve" },
+    state = preferences.options.preserve, enabled = not preferences.options.protect,
     tags = { option = "preserve" }, tooltip = { "rct.preserve-tooltip" } })
-  preserve.style.left_margin = 20
-  local preserve_tiles = content.add({ type = "checkbox", name = "preserve_tiles", caption = { "rct.preserve-tiles" },
-    state = preferences.options.preserve_tiles, enabled = preferences.options.protect, visible = preferences.options.protect,
-    tags = { option = "preserve_tiles" }, tooltip = { "rct.preserve-tiles-tooltip" } })
-  preserve_tiles.style.left_margin = 20
-  local preservation_enabled = preferences.options.protect
-    and (preferences.options.preserve or preferences.options.preserve_tiles)
+  local preservation_enabled = preferences.options.preserve
   local refill = content.add({ type = "checkbox", name = "refill", caption = { "rct.refill" },
     state = preferences.options.refill, visible = preservation_enabled,
     enabled = preservation_enabled and preferences.options.resources, tags = { option = "refill" },
     tooltip = { "rct.refill-tooltip" } })
-  refill.style.left_margin = 40
+  refill.style.left_margin = 20
   content.add({ type = "checkbox", name = "confirm_action", caption = { "rct.confirm-action" },
     state = preferences.options.confirm, tags = { option = "confirm" }, tooltip = { "rct.confirm-action-tooltip" } })
-  local warning_key = preferences.options.preserve and "rct.preserve-warning"
-    or preferences.options.preserve_tiles and "rct.reset-tiles-warning" or "rct.reset-warning"
+  local warning_key = preferences.options.preserve and "rct.preserve-warning" or "rct.reset-warning"
   local warning = content.add({ type = "label", caption = { warning_key } })
   warning.style.single_line = false
   warning.style.maximal_width = WIDTH - 40
@@ -97,13 +96,34 @@ function M.show(player)
   if pending and preferences.options.confirm then
     local confirmation = content.add({ type = "frame", name = "confirmation", direction = "vertical" })
     confirmation.style.horizontally_stretchable = true
-    local summary = confirmation.add({ type = "label", caption = { "rct.preview", #pending.chunks, pending.selected,
-      pending.skipped.players, pending.skipped.structures, pending.skipped.ungenerated } })
+    local disabled_reason, hint
+    if #pending.chunks == 0 then
+      disabled_reason = { "rct.confirm-no-eligible", pending.skipped.players, pending.skipped.structures,
+        pending.skipped.ungenerated, pending.selected }
+      if pending.skipped.structures > 0 then
+        hint = { "rct.confirm-structures-hint", { "rct.protect" }, { "rct.preserve" } }
+      elseif pending.skipped.players > 0 then
+        hint = { "rct.confirm-players-hint" }
+      else
+        hint = { "rct.confirm-ungenerated-hint" }
+      end
+    elseif storage.job then
+      disabled_reason, hint = { "rct.busy" }, { "rct.confirm-busy-hint" }
+    end
+    local summary = confirmation.add({ type = "label", name = disabled_reason and "blocked_reason" or "summary",
+      style = disabled_reason and "bold_orange_label" or "label",
+      caption = disabled_reason or { "rct.preview", #pending.chunks, pending.selected,
+        pending.skipped.players, pending.skipped.structures, pending.skipped.ungenerated } })
     summary.style.single_line = false
     summary.style.maximal_width = WIDTH - 64
+    if hint then
+      local help = confirmation.add({ type = "label", name = "blocked_hint", caption = hint })
+      help.style.single_line = false
+      help.style.maximal_width = WIDTH - 64
+    end
     local actions = confirmation.add({ type = "flow", name = "actions", direction = "horizontal" })
     actions.add({ type = "button", name = "confirm", caption = { "rct.confirm" }, style = "confirm_button",
-      enabled = #pending.chunks > 0 and not storage.job })
+      enabled = not disabled_reason, tooltip = disabled_reason })
     actions.add({ type = "button", name = "cancel", caption = { "rct.cancel" } })
   end
   local status = content.add({ type = "label", name = "status", caption = preferences.status

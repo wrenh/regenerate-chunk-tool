@@ -1,6 +1,6 @@
 {
   "name": "regenerate-chunk-tool",
-  "version": "0.1.7",
+  "version": "0.1.15",
   "title": "Regenerate Chunk Tool",
   "author": "MustBeZipTied",
   "description": "Select chunks to regenerate with configurable enemies, trees, rocks, resources and other natural features, protection safeguards and an updated minimap.",

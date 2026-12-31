@@ -15,11 +15,21 @@ end)
 
 remote.add_interface("regenerate-chunk-tests", {
   unit_tests = unit_tests,
-  legacy_preservation = function(index)
+  legacy_preservation = function(index, entities, tiles, chunks)
     local options = storage.preferences[index].options
-    options.protect = false
-    options.preserve = true
-    options.preserve_tiles = nil
+    options.protect = chunks
+    options.preserve = entities
+    options.preserve_tiles = tiles
+    options.preserve_creep = nil
+    options.refill = nil
+    options.preserve_scorch = nil
+  end,
+  options = function(index)
+    return storage.preferences[index].options
+  end,
+  preview_busy = function(busy)
+    assert(not storage.job or storage.job.preview_fixture, "A real regeneration job is active")
+    storage.job = busy and { preview_fixture = true } or nil
   end,
   dispatch = function(event)
     local handler = assert(script.get_event_handler(event.name), "Missing production event handler")
@@ -31,8 +41,9 @@ remote.add_interface("regenerate-chunk-tests", {
   end,
   job = function()
     if storage.job then
-      return { completed = storage.job.completed, index = storage.job.index,
-        reference = storage.job.reference and storage.job.reference.valid and storage.job.reference.index }
+      return { completed = storage.job.completed, index = storage.job.index, phase = storage.job.phase,
+        reference = storage.job.reference and storage.job.reference.valid and storage.job.reference.index,
+        cliff_reference = storage.job.cliff_reference and storage.job.cliff_reference.valid and storage.job.cliff_reference.index }
     end
   end,
   candidates = function(surface_index)

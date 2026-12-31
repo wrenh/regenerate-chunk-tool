@@ -1,21 +1,36 @@
 local M = {}
-M.limit = 5120
+local cliffs = require("scripts.cliffs")
+local scorch = require("scripts.scorch")
+M.limit = 12288
 M.categories = { "enemies", "trees", "rocks", "cliffs", "resources", "decoratives", "other" }
 local BATCH_SIZE = 4
+local rail_types = {
+  ["straight-rail"] = true, ["half-diagonal-rail"] = true, ["curved-rail-a"] = true, ["curved-rail-b"] = true,
+  ["legacy-straight-rail"] = true, ["legacy-curved-rail"] = true,
+  ["elevated-straight-rail"] = true, ["elevated-half-diagonal-rail"] = true,
+  ["elevated-curved-rail-a"] = true, ["elevated-curved-rail-b"] = true
+}
 local player_tile_types = {}
+local creep_names = { "enemy-decal", "enemy-decal-transparent", "worms-decal", "shroom-decal",
+  "lichen-decal", "red-croton", "red-pita", "muddy-stump" }
+local creep_types = {}
+for _, name in ipairs(creep_names) do creep_types[name] = true end
 
 function M.defaults()
-  local options = { protect = true, preserve = false, preserve_tiles = false, refill = false, confirm = true }
+  local options = { protect = false, preserve = true, preserve_tiles = true, preserve_creep = true,
+    preserve_scorch = true, refill = true, confirm = true }
   for _, category in ipairs(M.categories) do options[category] = true end
   return options
 end
 
 function M.copy_options(options)
   local result = {
-    protect = options.protect,
-    preserve = options.protect and options.preserve or false,
-    preserve_tiles = options.protect and options.preserve_tiles or false,
-    refill = options.protect and options.resources and (options.preserve or options.preserve_tiles) and options.refill or false,
+    protect = options.protect or options.preserve,
+    preserve = options.preserve,
+    preserve_tiles = options.preserve,
+    preserve_creep = options.preserve_creep ~= false,
+    preserve_scorch = options.preserve_scorch ~= false,
+    refill = options.resources and options.preserve and options.refill or false,
     confirm = options.confirm
   }
   for _, category in ipairs(M.categories) do result[category] = options[category] end
@@ -37,6 +52,34 @@ local function chunk_key(position)
   return position.x .. "," .. position.y
 end
 
+local function capture_decoratives(surface, chunk, names)
+  local snapshot = {}
+  for _, decorative in pairs(surface.find_decoratives_filtered({ area = M.area(chunk), name = names })) do
+    if inside(decorative.position, chunk) then
+      local amount = decorative.amount
+      while amount > 0 do
+        local part = math.min(amount, 255)
+        snapshot[#snapshot + 1] = { name = decorative.decorative.name, position = decorative.position, amount = part }
+        amount = amount - part
+      end
+    end
+  end
+  return snapshot
+end
+
+local function restore_decoratives(surface, chunk, preserve, snapshot, names)
+  -- Jobs saved before this option have no snapshot; do not change their creep behavior.
+  if snapshot == nil and preserve ~= false then return end
+  for _, decorative in pairs(surface.find_decoratives_filtered({ area = M.area(chunk), name = names })) do
+    if inside(decorative.position, chunk) then
+      surface.destroy_decoratives({ position = decorative.position, name = decorative.decorative.name })
+    end
+  end
+  if preserve and snapshot and #snapshot > 0 then
+    surface.create_decoratives({ check_collision = false, decoratives = snapshot })
+  end
+end
+
 local function position_key(position)
   return chunk_key({ x = math.floor(position.x / 32), y = math.floor(position.y / 32) })
 end
@@ -54,6 +97,14 @@ end
 
 local function player_tile(tile)
   return player_tile_type(tile.name) or player_tile_type(tile.hidden_tile) or player_tile_type(tile.double_hidden_tile)
+end
+
+local function landfill_tile_type(name)
+  return name == "landfill" or (name and prototypes.tile[name] and prototypes.tile[name].is_foundation)
+end
+
+local function landfill_tile(tile)
+  return landfill_tile_type(tile.name) or landfill_tile_type(tile.hidden_tile) or landfill_tile_type(tile.double_hidden_tile)
 end
 
 local function capture_player_tiles(surface, chunk)
@@ -77,12 +128,15 @@ local function restore_player_tiles(surface, snapshot)
   if not snapshot or #snapshot.tiles == 0 then return end
   local tiles = {}
   for _, saved in ipairs(snapshot.tiles) do
-    tiles[#tiles + 1] = { name = saved.name, position = saved.position }
+    if surface.get_tile(saved.position).name ~= saved.name then
+      tiles[#tiles + 1] = { name = saved.name, position = saved.position }
+    end
   end
-  surface.set_tiles(tiles, false, false, false)
+  if #tiles > 0 then surface.set_tiles(tiles, false, false, false) end
   for _, saved in ipairs(snapshot.tiles) do
-    surface.set_hidden_tile(saved.position, saved.hidden)
-    surface.set_double_hidden_tile(saved.position, saved.double_hidden)
+    local tile = surface.get_tile(saved.position)
+    if tile.hidden_tile ~= saved.hidden then surface.set_hidden_tile(saved.position, saved.hidden) end
+    if tile.double_hidden_tile ~= saved.double_hidden then surface.set_double_hidden_tile(saved.position, saved.double_hidden) end
   end
 end
 
@@ -94,6 +148,7 @@ local function preserved_position(surface, position, snapshots)
 end
 
 local function overlaps_preserved_tiles(surface, entity, snapshots)
+  if entity.type == "cliff" then return cliffs.overlaps_tiles(surface, entity, player_tile) end
   if preserved_position(surface, entity.position, snapshots) then return true end
   local box = entity.bounding_box
   for x = math.floor(box.left_top.x), math.ceil(box.right_bottom.x) - 1 do
@@ -106,6 +161,7 @@ end
 
 function M.category(prototype, force_name)
   local kind, name = prototype.type, prototype.name
+  if scorch.is_entity(name) then return end
   if force_name == "enemy" or kind == "unit-spawner" or kind == "unit" or kind == "spider-unit" or kind == "segmented-unit"
     or (kind == "turret" and prototype.autoplace_specification) then
     return "enemies"
@@ -219,14 +275,48 @@ local function beneath_player_entity(surface, resource)
   return false
 end
 
+local function overlaps_player_building(surface, area, soft)
+  for _, entity in pairs(surface.find_entities_filtered({ area = area })) do
+    if entity.force.name ~= "neutral" and entity.force.name ~= "enemy" then
+      local prototype = entity.prototype
+      if prototype.remove_decoratives == "true" then return true end
+      if prototype.remove_decoratives == "automatic" and prototype.is_building
+        and not (soft and rail_types[entity.type]) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function decorative_area(decorative)
+  local box, position = decorative.decorative.collision_box, decorative.position
+  return { left_top = { x = position.x + box.left_top.x, y = position.y + box.left_top.y },
+    right_bottom = { x = position.x + box.right_bottom.x, y = position.y + box.right_bottom.y },
+    orientation = box.orientation }
+end
+
 local function resource_key(name, position)
   return name .. ":" .. chunk_key(position)
+end
+
+local function water_occludes_resource(snapshot, name, position)
+  if not snapshot or not snapshot.water_positions then return false end
+  local tile_position = { x = math.floor(position.x), y = math.floor(position.y) }
+  return snapshot.water_positions[chunk_key(tile_position)]
+    and not snapshot.native_water_resources[resource_key(name, position)]
 end
 
 local function capture_preservation(surface, chunk, options)
   local snapshot = options.preserve_tiles and capture_player_tiles(surface, chunk) or { tiles = {}, positions = {} }
   snapshot.resources = {}
   if options.resources then
+    snapshot.landfill_positions = {}
+    for _, tile in pairs(surface.find_tiles_filtered({ area = M.area(chunk) })) do
+      if inside(tile.position, chunk) and landfill_tile(tile) then
+        snapshot.landfill_positions[#snapshot.landfill_positions + 1] = tile.position
+      end
+    end
     local snapshots = { [chunk_key(chunk)] = snapshot }
     for _, entity in pairs(surface.find_entities_filtered({ area = M.area(chunk), type = "resource", force = "neutral" })) do
       if inside(entity.position, chunk) and ((options.preserve and beneath_player_entity(surface, entity))
@@ -317,26 +407,27 @@ local function reference_occupied(surface)
   return surface.count_entities_filtered({ type = "character", limit = 1 }) > 0
 end
 
-local function ensure_reference(job)
-  if job.reference and job.reference.valid then return job.reference end
+local function ensure_reference(job, cliff_workspace)
+  local field = cliff_workspace and "cliff_reference" or "reference"
+  if job[field] and job[field].valid then return job[field] end
   local serial = storage.reference_serial or 0
   local name
   repeat
     serial = serial + 1
-    name = "regenerate-chunk-tool-refill-reference-" .. serial
+    name = (cliff_workspace and "regenerate-chunk-tool-cliff-reference-" or "regenerate-chunk-tool-refill-reference-") .. serial
   until not game.surfaces[name]
   storage.reference_serial = serial
   local reference = game.create_surface(name, job.surface.map_gen_settings)
-  reference.generate_with_lab_tiles = job.surface.generate_with_lab_tiles
+  reference.generate_with_lab_tiles = cliff_workspace or job.surface.generate_with_lab_tiles
   for property in pairs(prototypes.surface_property) do
     reference.set_property(property, job.surface.get_property(property))
   end
   hide_reference(reference)
-  job.reference, job.reference_name = reference, name
+  job[field], job[field .. "_name"] = reference, name
   return reference
 end
 
-local function capture_exhausted_resources(job, chunk, snapshot)
+local function generated_reference(job, chunk)
   local reference = ensure_reference(job)
   if not reference.is_chunk_generated(chunk) then
     reference.request_to_generate_chunks({ x = chunk.x * 32 + 16, y = chunk.y * 32 + 16 }, 0)
@@ -348,6 +439,41 @@ local function capture_exhausted_resources(job, chunk, snapshot)
     log("Regenerate Chunk Tool: source surface disappeared during reference generation")
     return
   end
+  return reference
+end
+
+local function capture_water_occlusion(job, chunk, snapshot)
+  local reference = generated_reference(job, chunk)
+  if not reference then return end
+  snapshot.water_positions, snapshot.native_water_resources = {}, {}
+  for _, position in ipairs(snapshot.landfill_positions) do
+    if reference.get_tile(position).collides_with("water_tile") then
+      snapshot.water_positions[chunk_key(position)] = true
+    end
+  end
+  for _, resource in pairs(reference.find_entities_filtered({ area = M.area(chunk), type = "resource", force = "neutral" })) do
+    if inside(resource.position, chunk) then
+      snapshot.native_water_resources[resource_key(resource.name, resource.position)] = true
+    end
+  end
+  for key, resource in pairs(snapshot.resources) do
+    if water_occludes_resource(snapshot, resource.name, resource.position) then snapshot.resources[key] = nil end
+  end
+end
+
+local function capture_scorch_terrain(job, chunk, snapshot)
+  local reference = generated_reference(job, chunk)
+  if not reference then return end
+  for _, saved in ipairs(snapshot.tiles) do
+    local tile = reference.get_tile(saved.position)
+    saved.natural = { name = tile.name, hidden = tile.hidden_tile, double_hidden = tile.double_hidden_tile }
+    saved.natural_water = tile.collides_with("water_tile")
+  end
+end
+
+local function capture_exhausted_resources(job, chunk, snapshot)
+  local reference = generated_reference(job, chunk)
+  if not reference then return end
   local snapshots = { [chunk_key(chunk)] = snapshot }
   for _, resource in pairs(reference.find_entities_filtered({ area = M.area(chunk), type = "resource", force = "neutral" })) do
     if inside(resource.position, chunk) and ((job.options.preserve and beneath_player_entity(job.surface, resource))
@@ -367,59 +493,81 @@ local function capture_exhausted_resources(job, chunk, snapshot)
 end
 
 local function clear_reference_chunks(job)
-  local reference = job.reference
-  if not reference or not reference.valid or reference_occupied(reference) then return end
-  for chunk in reference.get_chunks() do
-    if reference.is_chunk_generated(chunk) then reference.delete_chunk(chunk) end
+  for _, field in ipairs({ "reference", "cliff_reference" }) do
+    local reference = job[field]
+    if reference and reference.valid and not reference_occupied(reference) then
+      for chunk in reference.get_chunks() do
+        if reference.is_chunk_generated(chunk) then reference.delete_chunk(chunk) end
+      end
+    end
   end
 end
 
 local function finish_job(job)
-  local reference = job.reference
-  if reference and reference.valid then
-    if not reference_occupied(reference) and game.delete_surface(reference) then
-      job.phase = "cleanup"
+  if not job.creep_finished and job.creep_chunks and #job.creep_chunks > 0 and job.surface.valid then
+    job.phase, job.creep_index = "creep", 1
+    return job
+  end
+  if job.phase ~= "cleanup" then
+    local pending, failures = {}, {}
+    for _, field in ipairs({ "reference", "cliff_reference" }) do
+      local reference = job[field]
+      if reference and reference.valid then
+        if not reference_occupied(reference) and game.delete_surface(reference) then
+          pending[#pending + 1] = reference
+        else
+          job.failed = job.failed + 1
+          failures[#failures + 1] = reference.name
+          for _, force in pairs(game.forces) do force.set_surface_hidden(reference, false) end
+          log("Regenerate Chunk Tool: could not safely remove temporary reference surface " .. reference.name)
+        end
+      end
+    end
+    if #failures > 0 then job.cleanup_failure = table.concat(failures, ", ") end
+    if #pending > 0 then
+      job.cleanup_surfaces, job.phase = pending, "cleanup"
       return job
     end
-    job.failed = job.failed + 1
-    job.cleanup_failure = job.reference_name
-    for _, force in pairs(game.forces) do force.set_surface_hidden(reference, false) end
-    log("Regenerate Chunk Tool: could not safely remove temporary reference surface " .. job.reference_name)
   end
   job.done = true
   storage.job = nil
   return job
 end
 
-local function filter_entities(surface, chunk, options, clear_for_regeneration, snapshots)
+local function filter_entities(surface, chunk, options, clear_for_regeneration, snapshots, creep, scorched)
   local success = true
   for _, entity in pairs(surface.find_entities_filtered({ area = M.area(chunk) })) do
     if entity.valid and inside(entity.position, chunk) and natural_entity(entity) then
       local category = M.category(entity.prototype, entity.force.name)
       local snapshot = snapshots and snapshots[position_key(entity.position)]
+      local water_occluded = category == "resources" and water_occludes_resource(snapshot, entity.name, entity.position)
       local preserve_resource = category == "resources" and options.resources
+        and not water_occluded
         and ((snapshot and snapshot.resources and snapshot.resources[resource_key(entity.name, entity.position)])
           or (options.preserve and (not snapshot or not snapshot.resources) and beneath_player_entity(surface, entity)))
       -- Preserve only deposits recorded before regeneration, not newly generated resources on paving.
-      if category and not preserve_resource and (not options[category] or (clear_for_regeneration and entity.prototype.autoplace_specification)
-        or (options.preserve_tiles and overlaps_preserved_tiles(surface, entity, snapshots))) then
-        if not entity.destroy() then
+      if category and not preserve_resource and (water_occluded or not options[category]
+        or (clear_for_regeneration and entity.prototype.autoplace_specification)
+        or (options.preserve_tiles and overlaps_preserved_tiles(surface, entity, snapshots))
+        or ((category == "rocks" or category == "trees") and overlaps_player_building(surface, entity.bounding_box, false))) then
+        if not entity.destroy({ do_cliff_correction = entity.type == "cliff" }) then
           success = false
           log("Regenerate Chunk Tool: could not remove " .. entity.name .. " at " .. chunk.x .. "," .. chunk.y)
         end
       end
     end
   end
-  if not options.decoratives or clear_for_regeneration then
-    surface.destroy_decoratives({ area = M.area(chunk) })
-  elseif options.preserve_tiles then
-    for _, decorative in pairs(surface.find_decoratives_filtered({ area = M.area(chunk) })) do
-      if inside(decorative.position, chunk) and preserved_position(surface, decorative.position, snapshots) then
-        surface.destroy_decoratives({ position = decorative.position, name = decorative.decorative.name })
-      end
+  for _, decorative in pairs(surface.find_decoratives_filtered({ area = M.area(chunk) })) do
+    if inside(decorative.position, chunk) and (not options.decoratives or clear_for_regeneration
+      or (options.preserve_tiles and preserved_position(surface, decorative.position, snapshots))
+      or overlaps_player_building(surface, decorative_area(decorative), decorative.decorative.grows_through_rail_path)) then
+      surface.destroy_decoratives({ position = decorative.position, name = decorative.decorative.name })
     end
   end
-  return success
+  restore_decoratives(surface, chunk, options.preserve_creep, creep, creep_names)
+  local restored = scorch.restore(surface, M.area(chunk), scorched, options.preserve_scorch, player_tile, options.preserve)
+  restore_decoratives(surface, chunk, options.preserve_scorch, scorched and scorched.decoratives, scorch.decorative_names)
+  return success and restored
 end
 
 local function track_chunks(job)
@@ -445,7 +593,9 @@ function M.on_chunk_generated(event)
     local snapshot = job.tile_snapshots[chunk_key(event.position)]
     restore_player_tiles(event.surface, snapshot)
     local restored = restore_resources(event.surface, snapshot)
-    local filtered = filter_entities(event.surface, event.position, job.options, false, job.tile_snapshots)
+    local filtered = filter_entities(event.surface, event.position, job.options, false, job.tile_snapshots,
+      job.creep_snapshots and job.creep_snapshots[chunk_key(event.position)],
+      job.scorch_snapshots and job.scorch_snapshots[chunk_key(event.position)])
     if not restored or not filtered then
       job.failed = job.failed + 1
     end
@@ -483,16 +633,32 @@ end
 
 function M.start(plan, player)
   if storage.job then return false end
+  local creep_snapshots, scorch_snapshots = {}, {}
+  -- Capture the whole selection before generated nests can spill creep into later batches.
+  for _, chunk in ipairs(plan.chunks) do
+    creep_snapshots[chunk_key(chunk)] = plan.options.preserve_creep and capture_decoratives(plan.surface, chunk, creep_names) or {}
+    local snapshot = scorch.capture(plan.surface, M.area(chunk))
+    snapshot.decoratives = plan.options.preserve_scorch and capture_decoratives(plan.surface, chunk, scorch.decorative_names) or {}
+    scorch_snapshots[chunk_key(chunk)] = snapshot
+  end
   storage.job = {
     surface = plan.surface,
     chunks = plan.chunks,
+    selected = plan.selected,
     options = plan.options,
     player_index = player.index,
     force = player.force,
     index = 1,
     completed = 0,
-    skipped = 0,
+    skipped = plan.skipped.players + plan.skipped.structures + plan.skipped.ungenerated,
+    skipped_players = plan.skipped.players,
     failed = 0,
+    cliffs_restored = 0,
+    cliffs_skipped = 0,
+    cliff_skipped_chunks = 0,
+    creep_snapshots = creep_snapshots,
+    scorch_snapshots = scorch_snapshots,
+    creep_chunks = {},
     batch = {},
     phase = "select"
   }
@@ -504,7 +670,9 @@ function M.advance()
   local job = storage.job
   if not job then return end
   if job.phase == "cleanup" then
-    if job.reference and job.reference.valid then return job end
+    for _, reference in ipairs(job.cleanup_surfaces or { job.reference }) do
+      if reference.valid then return job end
+    end
     return finish_job(job)
   end
   if not job.surface.valid then
@@ -513,6 +681,30 @@ function M.advance()
   end
   local surface = job.surface
   track_chunks(job)
+  if job.phase == "creep" then
+    local last = math.min(#job.creep_chunks, job.creep_index + BATCH_SIZE - 1)
+    for index = job.creep_index, last do
+      local chunk = job.creep_chunks[index]
+      if surface.is_chunk_generated(chunk) then
+        restore_decoratives(surface, chunk, job.options.preserve_creep, job.creep_snapshots[chunk_key(chunk)], creep_names)
+        local scorched = job.scorch_snapshots and job.scorch_snapshots[chunk_key(chunk)]
+        if not scorch.restore(surface, M.area(chunk), scorched, job.options.preserve_scorch, player_tile, job.options.preserve)
+          and not chunk.failed then
+          job.failed = job.failed + 1
+          chunk.failed = true
+        end
+        restore_decoratives(surface, chunk, job.options.preserve_scorch, scorched and scorched.decoratives, scorch.decorative_names)
+        if job.force.valid then job.force.chart(surface, M.area(chunk)) end
+      else
+        job.failed = job.failed + 1
+        log("Regenerate Chunk Tool: could not restore creep in ungenerated chunk " .. chunk_key(chunk))
+      end
+    end
+    job.creep_index = last + 1
+    if job.creep_index <= #job.creep_chunks then return job end
+    job.creep_finished = true
+    return finish_job(job)
+  end
   if job.phase == "generate" then
     for _, chunk in ipairs(job.batch) do
       if surface.is_chunk_generated(chunk) then
@@ -532,10 +724,21 @@ function M.advance()
         local snapshot = job.tile_snapshots[chunk_key(chunk)]
         restore_player_tiles(surface, snapshot)
         local restored = restore_resources(surface, snapshot)
-        local filtered = filter_entities(surface, chunk, job.options, false, job.tile_snapshots)
+        local filtered = filter_entities(surface, chunk, job.options, false, job.tile_snapshots,
+          job.creep_snapshots and job.creep_snapshots[chunk_key(chunk)],
+          job.scorch_snapshots and job.scorch_snapshots[chunk_key(chunk)])
         local refilled = not job.options.refill or refill_resources(surface, snapshot)
+        -- Regenerated resources do not automatically reconnect preserved mining drills.
+        for _, drill in pairs(surface.find_entities_filtered({ area = M.area(chunk), type = "mining-drill" })) do
+          drill.update_connections()
+        end
         if job.force.valid then job.force.chart(surface, M.area(chunk)) end
-        if restored and filtered and refilled then job.completed = job.completed + 1 else job.failed = job.failed + 1 end
+        if restored and filtered and refilled then
+          job.completed = job.completed + 1
+        else
+          job.failed = job.failed + 1
+          chunk.failed = true
+        end
       elseif not chunk.failed then
         job.failed = job.failed + 1
         log("Regenerate Chunk Tool: chunk regeneration failed at " .. chunk.x .. "," .. chunk.y)
@@ -553,17 +756,29 @@ function M.advance()
     job.skipped = job.skipped + #job.chunks - job.index + 1
     job.index = #job.chunks + 1
   end
-  local catalog
+  local catalog, decorative_names
   while job.index <= #job.chunks and #job.batch < BATCH_SIZE do
     local chunk = job.chunks[job.index]
     local key = chunk_key(chunk)
+    local scorched = job.scorch_snapshots and job.scorch_snapshots[key]
+    local clear_scorch = job.options.preserve_scorch == false and scorched and #scorched.tiles > 0
     job.index = job.index + 1
     local protected = not surface.is_chunk_generated(chunk) or M.protection(surface, chunk, job.options)
-    if not protected and (job.options.preserve or job.options.preserve_tiles) then
-      local snapshot = capture_preservation(surface, chunk, job.options)
+    if not protected and (job.options.preserve or job.options.preserve_tiles or clear_scorch) then
+      local snapshot = (job.options.preserve or job.options.preserve_tiles) and capture_preservation(surface, chunk, job.options)
+        or { tiles = {}, positions = {}, resources = {} }
       job.tile_snapshots[key] = snapshot
-      if job.options.refill then
-        capture_exhausted_resources(job, chunk, snapshot)
+      local restore_cliffs = job.options.preserve and job.options.cliffs and cliffs.enabled(surface)
+      local check_water = snapshot.landfill_positions and #snapshot.landfill_positions > 0
+      if job.options.refill or restore_cliffs or check_water or clear_scorch then
+        if clear_scorch then capture_scorch_terrain(job, chunk, scorched) end
+        if check_water then capture_water_occlusion(job, chunk, snapshot) end
+        if job.options.refill and surface.valid then capture_exhausted_resources(job, chunk, snapshot) end
+        if restore_cliffs and surface.valid then
+          cliffs.generate(ensure_reference(job), ensure_reference(job, true), chunk)
+          hide_reference(job.reference)
+          hide_reference(job.cliff_reference)
+        end
         if not surface.valid then
           job.failed = job.failed + #job.chunks - job.index + 1 + #job.batch
           clear_reference_chunks(job)
@@ -574,16 +789,34 @@ function M.advance()
     end
     if protected then
       job.skipped = job.skipped + 1
+      if protected == "players" then job.skipped_players = (job.skipped_players or 0) + 1 end
       job.queued_chunks[key], job.spawned_units[key] = nil, nil
       job.tile_snapshots[key] = nil
     else
       job.active_chunks[key] = true
+      if job.creep_chunks then job.creep_chunks[#job.creep_chunks + 1] = chunk end
       job.queued_chunks[key] = nil
       for _, unit in ipairs(job.spawned_units[key] or {}) do remove_spawned_unit(job, unit) end
       job.spawned_units[key] = nil
       if job.options.preserve then
         local restored = restore_resources(surface, job.tile_snapshots[key])
-        local filtered = filter_entities(surface, chunk, job.options, true, job.tile_snapshots)
+        local filtered = filter_entities(surface, chunk, job.options, true, job.tile_snapshots,
+          job.creep_snapshots and job.creep_snapshots[key], scorched)
+        if restored and filtered and job.options.cliffs and cliffs.enabled(surface) then
+          local skipped, count, reason
+          if reference_occupied(job.reference) or reference_occupied(job.cliff_reference) then
+            count, skipped, reason = 0, 0, "occupied-reference"
+          else
+            filtered, count, skipped, reason = cliffs.restore(surface, job.reference, job.cliff_reference,
+              chunk, job.options.preserve_tiles, player_tile)
+          end
+          job.cliffs_restored = (job.cliffs_restored or 0) + count
+          job.cliffs_skipped = (job.cliffs_skipped or 0) + skipped
+          if reason then
+            job.cliff_skipped_chunks = (job.cliff_skipped_chunks or 0) + 1
+            log("Regenerate Chunk Tool: skipped cliff restoration at " .. key .. ": " .. reason)
+          end
+        end
         if restored and filtered then
           catalog = catalog or M.catalog(surface)
           local names = {}
@@ -593,10 +826,22 @@ function M.advance()
             end
           end
           if #names > 0 then surface.regenerate_entity(names, { chunk }) end
-          if job.options.decoratives then surface.regenerate_decorative(nil, { chunk }) end
+          if job.options.decoratives then
+            if not decorative_names then
+              decorative_names = {}
+              for name, prototype in pairs(prototypes.decorative) do
+                if prototype.autoplace_specification and not creep_types[name] and name ~= "nuclear-ground-patch" then
+                  decorative_names[#decorative_names + 1] = name
+                end
+              end
+              table.sort(decorative_names)
+            end
+            if #decorative_names > 0 then surface.regenerate_decorative(decorative_names, { chunk }) end
+          end
           job.batch[#job.batch + 1] = chunk
         else
           job.failed = job.failed + 1
+          chunk.failed = true
           if job.force.valid then job.force.chart(surface, M.area(chunk)) end
           job.tile_snapshots[key] = nil
         end

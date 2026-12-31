@@ -12,9 +12,10 @@ $temporary = Join-Path ([IO.Path]::GetTempPath()) ($name + '-' + [Guid]::NewGuid
 try {
     $archive = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in @('info.json', 'data.lua', 'control.lua', 'scripts\reset.lua', 'scripts\gui.lua',
+        foreach ($file in @('info.json', 'data.lua', 'control.lua', 'scripts\reset.lua', 'scripts\gui.lua', 'scripts\cliffs.lua',
+                'scripts\scorch.lua',
                 'graphics\regenerate-chunk-tool.png', 'graphics\regenerate-chunk-tool-small.png',
-                'locale\en\regenerate-chunk-tool.cfg', 'README.md', 'LICENSE', 'changelog.txt')) {
+                'locale\en\regenerate-chunk-tool.cfg', 'thumbnail.png', 'README.md', 'LICENSE', 'changelog.txt')) {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $PSScriptRoot $file),
                 ($name + '/' + $file.Replace('\', '/')), [IO.Compression.CompressionLevel]::Optimal) | Out-Null
         }
