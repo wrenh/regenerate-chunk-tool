@@ -1,0 +1,55 @@
+---------------------------------------------------------------------------------------------------
+Version: 0.1.6
+Date: 2026-12-29
+  Features:
+    - Add default-off Refill preserved resources for either preservation mode.
+    - Use tile-coordinate generator richness for finite resources and stored initial amounts for infinite resources.
+  Bugfixes:
+    - Preserve existing resources beneath player tiles even when no building overlaps them, including full chunk resets.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.5
+Date: 2026-12-29
+  Bugfixes:
+    - Retain enabled resources and their remaining amounts beneath preserved player entities, including on preserved tiles.
+  Changes:
+    - Indent both preservation options beneath the chunk-protection checkbox.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.4
+Date: 2026-12-29
+  Changes:
+    - Hide and clear both preservation options when chunk protection is unchecked.
+    - Show them unchecked when protection is enabled again.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.3
+Date: 2026-12-29
+  Features:
+    - Add default-unchecked Preserve player tiles, including hidden foundation layers.
+    - Prevent natural entity footprints and decorative placements on preserved player tiles.
+  Changes:
+    - Rename entity preservation to Preserve player entities.
+    - Keep protection usable and clear/disable both preservation controls when protection is unchecked.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.2
+Date: 2026-12-29
+  Changes:
+    - Remove the surface label and generation heading/reset icon.
+    - Add a Reset options button at the bottom of the pane.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.1
+Date: 2026-12-29
+  Bugfixes:
+    - Filter generated nests before spawning and remove their creatures across chunk boundaries.
+  Changes:
+    - Replace accordion controls with plain checkboxes and add a default-enabled Confirm action option.
+    - Increase the maximum selection to 5120 chunks.
+  Graphics:
+    - Add a beveled green circular-arrow tool icon to the toolbar, selection tool and pane button.
+---------------------------------------------------------------------------------------------------
+Version: 0.1.0
+Date: 2026-12-29
+  Features:
+    - Add a toolbar selection tool with configurable natural generation and confirmation.
+    - Regenerate selected chunks using their surface seed and current generation settings.
+    - Filter enemies, trees, rocks, cliffs, resources, decoratives and other natural entities.
+    - Offer safe natural-only preservation of player entities and existing terrain.
+    - Protect players, skip structures by default, limit selections and refresh the map.

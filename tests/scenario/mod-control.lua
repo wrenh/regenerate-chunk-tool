@@ -1,0 +1,52 @@
+require("production")
+local unit_tests = require("unit-tests")
+local reset = require("scripts.reset")
+
+local spawn_handler = script.get_event_handler(defines.events.on_entity_spawned)
+script.on_event(defines.events.on_entity_spawned, function(event)
+  if event.spawner.valid and event.spawner.surface.name == "native-nauvis-enemies" then
+    storage.native_spawns = storage.native_spawns or {}
+    storage.native_spawns[event.entity.unit_number] = {
+      entity = event.entity, source = event.spawner.position
+    }
+  end
+  if spawn_handler then spawn_handler(event) end
+end)
+
+remote.add_interface("regenerate-chunk-tests", {
+  unit_tests = unit_tests,
+  legacy_preservation = function(index)
+    local options = storage.preferences[index].options
+    options.protect = false
+    options.preserve = true
+    options.preserve_tiles = nil
+  end,
+  dispatch = function(event)
+    local handler = assert(script.get_event_handler(event.name), "Missing production event handler")
+    handler(event)
+  end,
+  pending = function(index)
+    local pending = storage.preferences[index].pending
+    if pending then return { count = #pending.chunks, skipped = pending.skipped } end
+  end,
+  job = function()
+    if storage.job then return { completed = storage.job.completed, index = storage.job.index } end
+  end,
+  candidates = function(surface_index)
+    return reset.catalog(game.surfaces[surface_index])
+  end,
+  spawn_counts = function(area)
+    local result = { selected_origin = 0, neighbor_origin = 0 }
+    for _, entry in pairs(storage.native_spawns or {}) do
+      if entry.entity.valid then
+        if entry.source.x >= area.left_top.x and entry.source.x < area.right_bottom.x
+          and entry.source.y >= area.left_top.y and entry.source.y < area.right_bottom.y then
+          result.selected_origin = result.selected_origin + 1
+        else
+          result.neighbor_origin = result.neighbor_origin + 1
+        end
+      end
+    end
+    return result
+  end
+})

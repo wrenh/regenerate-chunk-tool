@@ -1,0 +1,10 @@
+{
+  "name": "regenerate-chunk-tool",
+  "version": "0.1.6",
+  "title": "Regenerate Chunk Tool",
+  "author": "MustBeZipTied",
+  "description": "Select chunks to regenerate with configurable enemies, trees, rocks, resources and other natural features, protection safeguards and an updated minimap.",
+  "homepage": "https://github.com/wrenh/regenerate-chunk-tool",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1.0"]
+}
