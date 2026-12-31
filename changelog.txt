@@ -1,4 +1,13 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.7
+Date: 2026-12-31
+  Features:
+    - Extend opt-in refill to restore exhausted or previously erased deposits beneath preserved tiles and buildings.
+    - Identify missing deposits using a temporary hidden surface with matching native generation settings and surface properties.
+  Changes:
+    - Rename the option to Refill preserved and exhausted resources.
+    - Clear reference chunks in batches and remove the temporary surface before reporting completion.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.6
 Date: 2026-12-29
   Features:

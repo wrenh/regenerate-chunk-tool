@@ -9,7 +9,9 @@ local drill, pumpjack, covered_ore, covered_oil, covered_amounts, saved_tile_res
 local fresh_amounts, native_refill_surface, native_refill_drill, native_refill_ore, native_refill_amount, native_refill_area
 local tiled_resource_positions, tiled_resource_amounts
 local vanished_resource_position
+local vanished_oil_position, vanished_oil_amount, vanished_oil_initial
 local expected_failures = 0
+local uranium_surface, uranium_pipe, uranium_kept, uranium_missing, uranium_amounts, uranium_area
 
 local function dispatch(name, values)
   values.name, values.player_index, values.tick = name, player.index, game.tick
@@ -300,7 +302,17 @@ script.on_event(defines.events.on_tick, function()
   end
 
   assert(game.tick - ticks < 120, "Regeneration test job did not finish")
-  if remote.call("regenerate-chunk-tests", "job") then return end
+  local job = remote.call("regenerate-chunk-tests", "job")
+  if job then
+    if job.reference then
+      assert(player.force.get_surface_hidden(game.surfaces[job.reference]), "The temporary refill surface is visible")
+    end
+    return
+  end
+  for _, candidate in pairs(game.surfaces) do
+    assert(not candidate.name:find("regenerate-chunk-tool-refill-reference-", 1, true),
+      "A temporary refill surface remained after completion")
+  end
   assert(panel().content.status.caption[1] == "rct.completed"
     and tonumber(panel().content.status.caption[5]) == expected_failures,
     "A reset reported a failure despite appearing to finish: " .. helpers.table_to_json(panel().content.status.caption))
@@ -506,10 +518,19 @@ script.on_event(defines.events.on_tick, function()
       end
     end
     assert(vanished_resource_position, "The vanished-deposit fixture was not created")
+    for _, resource in pairs(surface.find_entities_filtered({ name = "rct-test-oil", area = selected_area })) do
+      if resource ~= covered_oil then
+        vanished_oil_position, vanished_oil_amount, vanished_oil_initial = resource.position, resource.amount, resource.initial_amount
+        assert(resource.destroy())
+        break
+      end
+    end
+    assert(vanished_oil_position, "The vanished oil fixture was not created")
     surface.set_tiles({
       { name = "concrete", position = { x = math.floor(covered_ore.position.x), y = math.floor(covered_ore.position.y) } },
       { name = "stone-path", position = { x = math.floor(covered_oil.position.x), y = math.floor(covered_oil.position.y) } },
-      { name = "concrete", position = { x = math.floor(vanished_resource_position.x), y = math.floor(vanished_resource_position.y) } }
+      { name = "concrete", position = { x = math.floor(vanished_resource_position.x), y = math.floor(vanished_resource_position.y) } },
+      { name = "stone-path", position = { x = math.floor(vanished_oil_position.x), y = math.floor(vanished_oil_position.y) } }
     }, false, false, false)
     option("preserve_tiles", true)
     assert(not panel().content.preserve.state and panel().content.refill.visible and panel().content.refill.enabled
@@ -529,6 +550,8 @@ script.on_event(defines.events.on_tick, function()
       and surface.get_tile(tiled_resource_positions.oil).name == "stone-path", "Tile-only resource retention changed paving")
     assert(#surface.find_entities_filtered({ type = "resource", position = vanished_resource_position, radius = 0.01 }) == 0,
       "Tile preservation generated a deposit that no longer existed on paving")
+    assert(#surface.find_entities_filtered({ type = "resource", position = vanished_oil_position, radius = 0.01 }) == 0,
+      "Ordinary preservation restored exhausted oil without opting in")
     option("refill", true)
     select()
     confirm()
@@ -538,8 +561,15 @@ script.on_event(defines.events.on_tick, function()
     covered_oil = assert(surface.find_entities_filtered({ name = "rct-test-oil", position = tiled_resource_positions.oil, radius = 0.01 })[1])
     assert(covered_ore.amount == fresh_amounts.ore and covered_oil.amount == tiled_resource_amounts.initial_oil,
       "Tile-only full-reset refill did not restore exact finite/infinite amounts")
-    assert(#surface.find_entities_filtered({ type = "resource", position = vanished_resource_position, radius = 0.01 }) == 0,
-      "Refill recreated an already-vanished deposit on paving")
+    local exhausted = assert(surface.find_entities_filtered({
+      name = "rct-test-ore", position = vanished_resource_position, radius = 0.01
+    })[1], "Refill did not restore an already-vanished deposit on paving")
+    assert(exhausted.amount == fresh_amounts.ore, "An exhausted deposit did not receive its fresh generator amount")
+    local exhausted_oil = assert(surface.find_entities_filtered({
+      name = "rct-test-oil", position = vanished_oil_position, radius = 0.01
+    })[1], "Refill did not restore exhausted oil on paving")
+    assert(exhausted_oil.amount == math.max(vanished_oil_amount, vanished_oil_initial)
+      and exhausted_oil.initial_amount == vanished_oil_initial, "Restored exhausted oil has the wrong amounts")
     log("REGENERATE_CHUNK_TEST: tile-only ore and oil retain remaining amounts by default and refill only when requested")
     local settings = surface.map_gen_settings
     settings.property_expression_names = settings.property_expression_names or {}
@@ -627,7 +657,77 @@ script.on_event(defines.events.on_tick, function()
   elseif phase == "native-ore-refill" then
     assert(native_refill_drill.valid and native_refill_ore.valid and native_refill_ore.amount == native_refill_amount,
       "Native finite ore refill did not match its actual freshly generated amount")
-    log("REGENERATE_CHUNK_TEST: native finite ore refill matches its original generated richness without reference surfaces")
+    log("REGENERATE_CHUNK_TEST: native finite ore refill matches its original generated richness")
+    local settings = game.surfaces.nauvis.map_gen_settings
+    settings.seed = 43210
+    settings.autoplace_controls["uranium-ore"] = { frequency = 100, size = 6, richness = 1 }
+    uranium_surface = game.create_surface("native-uranium-tests", settings)
+    uranium_surface.request_to_generate_chunks({ 3216, 3216 }, 2)
+    uranium_surface.force_generate_chunk_requests()
+    for _, resource in pairs(uranium_surface.find_entities_filtered({ name = "uranium-ore", limit = 1000 })) do
+      if resource.amount > 1 then
+        local x, y = math.floor(resource.position.x / 32), math.floor(resource.position.y / 32)
+        local area = { left_top = { x = x * 32, y = y * 32 },
+          right_bottom = { x = (x + 1) * 32, y = (y + 1) * 32 } }
+        for _, second in pairs(uranium_surface.find_entities_filtered({ name = "uranium-ore", area = area })) do
+          if second ~= resource and second.amount > 1 then
+            uranium_kept, uranium_missing, uranium_area = resource, second.position, area
+            uranium_amounts = { kept = resource.amount, missing = second.amount }
+            break
+          end
+        end
+        if uranium_kept then break end
+      end
+    end
+    assert(uranium_kept, "The native uranium generator did not produce two deposits in a chunk")
+    uranium_pipe = assert(uranium_surface.create_entity({
+      name = "pipe", position = uranium_kept.position, force = player.force
+    }))
+    for _, resource in pairs(uranium_surface.find_entities_filtered({ type = "resource", area = uranium_area })) do
+      if resource ~= uranium_kept then resource.destroy() end
+    end
+    uranium_kept.amount = 1
+    local tiles = {}
+    for x = uranium_area.left_top.x, uranium_area.right_bottom.x - 1 do
+      for y = uranium_area.left_top.y, uranium_area.right_bottom.y - 1 do
+        tiles[#tiles + 1] = { name = "refined-concrete", position = { x = x, y = y } }
+      end
+    end
+    uranium_surface.set_tiles(tiles, false, false, false)
+    surface = uranium_surface
+    player.set_controller({ type = defines.controllers.remote, surface = surface, position = uranium_kept.position })
+    dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+    option("preserve_tiles", true)
+    option("refill", false)
+    select(uranium_area)
+    confirm()
+    phase, ticks = "native-uranium-preserve", game.tick
+  elseif phase == "native-uranium-preserve" then
+    assert(uranium_pipe.valid and uranium_kept.valid and uranium_kept.amount == 1,
+      "Ordinary preservation changed uranium beneath a player pipe")
+    assert(#surface.find_entities_filtered({ name = "uranium-ore", position = uranium_missing, radius = 0.01 }) == 0,
+      "Ordinary preservation restored exhausted uranium without opting in")
+    option("refill", true)
+    select(uranium_area)
+    confirm()
+    phase, ticks = "native-uranium-exhausted", game.tick
+  elseif phase == "native-uranium-exhausted" then
+    local restored = assert(surface.find_entities_filtered({
+      name = "uranium-ore", position = uranium_missing, radius = 0.01
+    })[1], "Refill did not restore missing native uranium beneath paving")
+    assert(restored.amount == uranium_amounts.missing and uranium_kept.amount == uranium_amounts.kept,
+      "Native uranium did not return to exact fresh generator amounts")
+    assert(uranium_pipe.valid and surface.get_tile(uranium_missing).name == "refined-concrete",
+      "Restoring uranium destroyed a player pipe or paving")
+    assert(#surface.find_decoratives_filtered({ area = uranium_area }) == 0,
+      "Restoring exhausted resources regenerated decoratives on paving")
+    for _, entity in pairs(surface.find_entities_filtered({ force = "neutral", area = uranium_area })) do
+      if entity.position.x >= uranium_area.left_top.x and entity.position.x < uranium_area.right_bottom.x
+        and entity.position.y >= uranium_area.left_top.y and entity.position.y < uranium_area.right_bottom.y then
+        assert(entity.type == "resource", "Restoring uranium generated other natural entities on paving")
+      end
+    end
+    log("REGENERATE_CHUNK_TEST: exhausted native uranium is restored beneath paving without disturbing pipes or generating decoratives")
     if script.active_mods["space-age"] then
       surface = game.planets.gleba.create_surface()
       local settings = surface.map_gen_settings
@@ -648,6 +748,8 @@ script.on_event(defines.events.on_tick, function()
       gleba_area = { left_top = { x = x * 32, y = y * 32 }, right_bottom = { x = (x + 1) * 32, y = (y + 1) * 32 } }
       player.set_controller({ type = defines.controllers.remote, surface = surface, position = nest.position })
       dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+      option("preserve", false)
+      option("preserve_tiles", false)
       assert(panel().content.enemies, "The native Gleba options did not open")
       select(gleba_area)
       confirm()

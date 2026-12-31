@@ -253,7 +253,8 @@ local function restore_resources(surface, snapshot)
       entity = surface.find_entities_filtered({ name = saved.name, position = saved.position, radius = 0.01 })[1]
       local prototype = prototypes.entity[saved.name]
       if not entity and prototype and prototype.type == "resource" then
-        entity = surface.create_entity({ name = saved.name, position = saved.position, force = "neutral" })
+        entity = surface.create_entity({ name = saved.name, position = saved.position, force = "neutral",
+          enable_tree_removal = false, enable_cliff_removal = false })
       end
       saved.entity = entity
     end
@@ -303,6 +304,91 @@ local function refill_resources(surface, snapshot)
     end
   end
   return success
+end
+
+local function hide_reference(surface)
+  for _, force in pairs(game.forces) do force.set_surface_hidden(surface, true) end
+end
+
+local function reference_occupied(surface)
+  for _, player in pairs(game.players) do
+    if player.surface == surface or player.physical_surface == surface then return true end
+  end
+  return surface.count_entities_filtered({ type = "character", limit = 1 }) > 0
+end
+
+local function ensure_reference(job)
+  if job.reference and job.reference.valid then return job.reference end
+  local serial = storage.reference_serial or 0
+  local name
+  repeat
+    serial = serial + 1
+    name = "regenerate-chunk-tool-refill-reference-" .. serial
+  until not game.surfaces[name]
+  storage.reference_serial = serial
+  local reference = game.create_surface(name, job.surface.map_gen_settings)
+  reference.generate_with_lab_tiles = job.surface.generate_with_lab_tiles
+  for property in pairs(prototypes.surface_property) do
+    reference.set_property(property, job.surface.get_property(property))
+  end
+  hide_reference(reference)
+  job.reference, job.reference_name = reference, name
+  return reference
+end
+
+local function capture_exhausted_resources(job, chunk, snapshot)
+  local reference = ensure_reference(job)
+  if not reference.is_chunk_generated(chunk) then
+    reference.request_to_generate_chunks({ x = chunk.x * 32 + 16, y = chunk.y * 32 + 16 }, 0)
+    reference.force_generate_chunk_requests()
+  end
+  hide_reference(reference)
+  if not job.surface.valid then
+    job.failed = job.failed + 1
+    log("Regenerate Chunk Tool: source surface disappeared during reference generation")
+    return
+  end
+  local snapshots = { [chunk_key(chunk)] = snapshot }
+  for _, resource in pairs(reference.find_entities_filtered({ area = M.area(chunk), type = "resource", force = "neutral" })) do
+    if inside(resource.position, chunk) and ((job.options.preserve and beneath_player_entity(job.surface, resource))
+      or (job.options.preserve_tiles and overlaps_preserved_tiles(job.surface, resource, snapshots))) then
+      local key = resource_key(resource.name, resource.position)
+      if not snapshot.resources[key]
+        and #job.surface.find_entities_filtered({ type = "resource", position = resource.position, radius = 0.01 }) == 0 then
+        snapshot.resources[key] = {
+          name = resource.name,
+          position = resource.position,
+          amount = resource.amount,
+          initial_amount = resource.initial_amount
+        }
+      end
+    end
+  end
+end
+
+local function clear_reference_chunks(job)
+  local reference = job.reference
+  if not reference or not reference.valid or reference_occupied(reference) then return end
+  for chunk in reference.get_chunks() do
+    if reference.is_chunk_generated(chunk) then reference.delete_chunk(chunk) end
+  end
+end
+
+local function finish_job(job)
+  local reference = job.reference
+  if reference and reference.valid then
+    if not reference_occupied(reference) and game.delete_surface(reference) then
+      job.phase = "cleanup"
+      return job
+    end
+    job.failed = job.failed + 1
+    job.cleanup_failure = job.reference_name
+    for _, force in pairs(game.forces) do force.set_surface_hidden(reference, false) end
+    log("Regenerate Chunk Tool: could not safely remove temporary reference surface " .. job.reference_name)
+  end
+  job.done = true
+  storage.job = nil
+  return job
 end
 
 local function filter_entities(surface, chunk, options, clear_for_regeneration, snapshots)
@@ -417,11 +503,13 @@ end
 function M.advance()
   local job = storage.job
   if not job then return end
+  if job.phase == "cleanup" then
+    if job.reference and job.reference.valid then return job end
+    return finish_job(job)
+  end
   if not job.surface.valid then
     job.failed = job.failed + #job.chunks - job.index + 1 + #job.batch
-    job.done = true
-    storage.job = nil
-    return job
+    return finish_job(job)
   end
   local surface = job.surface
   track_chunks(job)
@@ -470,19 +558,33 @@ function M.advance()
     local chunk = job.chunks[job.index]
     local key = chunk_key(chunk)
     job.index = job.index + 1
-    if not surface.is_chunk_generated(chunk) or M.protection(surface, chunk, job.options) then
+    local protected = not surface.is_chunk_generated(chunk) or M.protection(surface, chunk, job.options)
+    if not protected and (job.options.preserve or job.options.preserve_tiles) then
+      local snapshot = capture_preservation(surface, chunk, job.options)
+      job.tile_snapshots[key] = snapshot
+      if job.options.refill then
+        capture_exhausted_resources(job, chunk, snapshot)
+        if not surface.valid then
+          job.failed = job.failed + #job.chunks - job.index + 1 + #job.batch
+          clear_reference_chunks(job)
+          return finish_job(job)
+        end
+        protected = not surface.valid or not surface.is_chunk_generated(chunk) or M.protection(surface, chunk, job.options)
+      end
+    end
+    if protected then
       job.skipped = job.skipped + 1
       job.queued_chunks[key], job.spawned_units[key] = nil, nil
+      job.tile_snapshots[key] = nil
     else
-      if job.options.preserve or job.options.preserve_tiles then
-        job.tile_snapshots[key] = capture_preservation(surface, chunk, job.options)
-      end
       job.active_chunks[key] = true
       job.queued_chunks[key] = nil
       for _, unit in ipairs(job.spawned_units[key] or {}) do remove_spawned_unit(job, unit) end
       job.spawned_units[key] = nil
       if job.options.preserve then
-        if filter_entities(surface, chunk, job.options, true, job.tile_snapshots) then
+        local restored = restore_resources(surface, job.tile_snapshots[key])
+        local filtered = filter_entities(surface, chunk, job.options, true, job.tile_snapshots)
+        if restored and filtered then
           catalog = catalog or M.catalog(surface)
           local names = {}
           for _, category in ipairs(M.categories) do
@@ -504,11 +606,11 @@ function M.advance()
       end
     end
   end
+  clear_reference_chunks(job)
   if #job.batch > 0 then
     job.phase = job.options.preserve and "finish" or "generate"
   else
-    job.done = true
-    storage.job = nil
+    return finish_job(job)
   end
   return job
 end

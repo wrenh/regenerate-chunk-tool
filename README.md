@@ -65,17 +65,26 @@ mode. Existing resource deposits are the exception: they remain when
 no deposit existed before are removed. Other terrain still follows the selected
 reset mode.
 
-**Refill preserved resources** defaults off and appears when either preservation
+**Refill preserved and exhausted resources** defaults off and appears when either preservation
 option is enabled. It also requires **Resources and fluids**. It raises existing
 preserved ore to at least the fresh generator richness at its tile coordinates,
 and infinite resources such as oil to at least their stored initial amounts.
-Richer deposits are never reduced. It does not recreate deposits that were
-already completely mined away.
+Richer deposits are never reduced. Missing or fully mined deposits beneath
+preserved buildings or player tiles are also recreated where the current native
+generator places them. This includes recovering ore removed by an earlier reset.
+Other natural entities and decoratives remain excluded from preserved tiles.
 
 Finite refill uses the current surface seed and generation settings, not a
 historical save. If a resource has no valid fresh richness, it remains intact
 and the operation reports a failure rather than guessing an amount. No
-temporary reference surfaces are created.
+temporary reference surfaces are used when refill is off. With refill on, a
+temporary native-generated surface identifies missing resource placements using
+the same generation settings and surface properties. It is hidden from the native
+surface list, its chunks are cleared in batches, and it is deleted before the
+operation reports completion. Do not uninstall the mod while an operation is
+running. If a player or character enters the temporary surface through another
+mod or a script, cleanup is refused and explicitly reported rather than deleting
+the character.
 
 Factorio does not expose who placed an existing tile. Detection uses
 player-placeable tile prototypes and their hidden layers, so unusual mods that

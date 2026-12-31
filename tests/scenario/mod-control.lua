@@ -30,7 +30,10 @@ remote.add_interface("regenerate-chunk-tests", {
     if pending then return { count = #pending.chunks, skipped = pending.skipped } end
   end,
   job = function()
-    if storage.job then return { completed = storage.job.completed, index = storage.job.index } end
+    if storage.job then
+      return { completed = storage.job.completed, index = storage.job.index,
+        reference = storage.job.reference and storage.job.reference.valid and storage.job.reference.index }
+    end
   end,
   candidates = function(surface_index)
     return reset.catalog(game.surfaces[surface_index])

@@ -65,6 +65,7 @@ advance = function()
   local message = { job.done and "rct.completed" or "rct.progress", job.completed, #job.chunks, job.skipped, job.failed }
   if player then
     gui.status(player, message)
+    if job.done and job.cleanup_failure then player.print({ "rct.reference-cleanup-failed", job.cleanup_failure }) end
     if job.done then player.print(message) end
   elseif job.done then
     log("Regenerate Chunk Tool: completed job for removed player " .. job.player_index)
