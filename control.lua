@@ -7,6 +7,7 @@ local function notify(player, key, ...)
   local message = { "rct." .. key, ... }
   player.print(message)
   gui.status(player, message)
+  script.on_event(defines.events.on_tick, advance)
 end
 
 local function permitted(player)
@@ -57,24 +58,23 @@ end
 
 advance = function()
   local job = reset.advance()
-  if not job then
-    script.on_event(defines.events.on_tick, nil)
-    return
-  end
-  local player = game.get_player(job.player_index)
-  local message = { job.done and "rct.completed" or "rct.progress", job.completed, job.selected or #job.chunks,
-    job.skipped, job.failed, job.cliffs_restored or 0, job.cliffs_skipped or 0, job.skipped_players or 0 }
-  if player then
-    gui.status(player, message)
-    if job.done and job.cleanup_failure then player.print({ "rct.reference-cleanup-failed", job.cleanup_failure }) end
-    if job.done and (job.cliff_skipped_chunks or 0) > 0 then
-      player.print({ "rct.cliff-restoration-skipped", job.cliff_skipped_chunks })
+  if job then
+    local player = game.get_player(job.player_index)
+    local message = { job.done and "rct.completed" or "rct.progress", job.completed, job.selected or #job.chunks,
+      job.skipped, job.failed, job.cliffs_restored or 0, job.cliffs_skipped or 0, job.skipped_players or 0 }
+    if player then
+      gui.status(player, message)
+      if job.done and job.cleanup_failure then player.print({ "rct.reference-cleanup-failed", job.cleanup_failure }) end
+      if job.done and (job.cliff_skipped_chunks or 0) > 0 then
+        player.print({ "rct.cliff-restoration-skipped", job.cliff_skipped_chunks })
+      end
+      if job.done then player.print(message) end
+    elseif job.done then
+      log("Regenerate Chunk Tool: completed job for removed player " .. job.player_index)
     end
-    if job.done then player.print(message) end
-  elseif job.done then
-    log("Regenerate Chunk Tool: completed job for removed player " .. job.player_index)
   end
-  if job.done then script.on_event(defines.events.on_tick, nil) end
+  local pending_status = gui.expire_statuses()
+  if not storage.job and not pending_status then script.on_event(defines.events.on_tick, nil) end
 end
 
 script.on_init(function() storage.preferences = {} end)
@@ -84,10 +84,10 @@ script.on_configuration_changed(function()
     gui.preferences(player).pending = nil
     if player.gui.screen[gui.name] then gui.show(player) end
   end
-  if storage.job then script.on_event(defines.events.on_tick, advance) end
+  script.on_event(defines.events.on_tick, (storage.job or gui.has_status()) and advance or nil)
 end)
 script.on_load(function()
-  if storage.job then script.on_event(defines.events.on_tick, advance) end
+  script.on_event(defines.events.on_tick, (storage.job or gui.has_status()) and advance or nil)
 end)
 script.on_event(defines.events.on_chunk_generated, reset.on_chunk_generated)
 script.on_event(defines.events.on_entity_spawned, reset.on_entity_spawned)
@@ -119,7 +119,7 @@ local function selected(event)
   local preferences = gui.preferences(player)
   local plan, failure = reset.prepare(event.surface, event.area, preferences.options)
   if not plan then notify(player, failure, reset.limit); return end
-  preferences.status = nil
+  preferences.status, preferences.status_expires = nil, nil
   if preferences.options.confirm then
     preferences.pending = plan
     gui.show(player)

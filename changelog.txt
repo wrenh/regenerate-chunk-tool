@@ -1,4 +1,11 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.16
+Date: 2026-12-31
+  Changes:
+    - Remove permanent bottom warnings and selection hints from the pane.
+    - Hide action feedback 10 seconds after its most recent update, including while the pane is closed.
+    - Keep confirmation details and move selection-limit/backup help into the tool button tooltip.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.15
 Date: 2026-12-31
   Changes:

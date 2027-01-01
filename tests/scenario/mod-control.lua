@@ -1,6 +1,14 @@
 require("production")
 local unit_tests = require("unit-tests")
 local reset = require("scripts.reset")
+local gui = require("scripts.gui")
+local expire_statuses = gui.expire_statuses
+gui.expire_statuses = function()
+  local had_status = gui.has_status()
+  local pending = expire_statuses()
+  if had_status and not pending then storage.feedback_expired_at = game.tick end
+  return pending
+end
 
 local spawn_handler = script.get_event_handler(defines.events.on_entity_spawned)
 script.on_event(defines.events.on_entity_spawned, function(event)
@@ -26,6 +34,11 @@ remote.add_interface("regenerate-chunk-tests", {
   end,
   options = function(index)
     return storage.preferences[index].options
+  end,
+  feedback = function(index)
+    local preferences = storage.preferences[index]
+    return { message = preferences.status, expires = preferences.status_expires,
+      expired_at = storage.feedback_expired_at, worker = script.get_event_handler(defines.events.on_tick) ~= nil }
   end,
   preview_busy = function(busy)
     assert(not storage.job or storage.job.preview_fixture, "A real regeneration job is active")

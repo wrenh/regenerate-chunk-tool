@@ -30,6 +30,7 @@ local nuclear_tiles, nuclear_natural_tiles, nuclear_building, nuclear_paving, or
 local new_nuclear_mark
 local operating_drill, operating_belt, operating_target, operating_harvested
 local protected_rail, rail_soft_added
+local feedback_first_deadline, feedback_deadline
 
 local function dispatch(name, values)
   values.name, values.player_index, values.tick = name, player.index, game.tick
@@ -46,6 +47,13 @@ local function assert_checked_defaults()
       assert(element.state == (element.name ~= "protect") and element.enabled == (element.name ~= "protect") and element.visible,
         "A default option is not checked and available: " .. element.name)
     end
+  end
+end
+
+local function assert_quiet_pane()
+  assert(not panel().content.status.visible, "Idle panel feedback is still visible")
+  for _, element in ipairs(panel().content.children) do
+    if element.type == "label" then assert(not element.visible, "A permanent bottom warning or hint is still shown") end
   end
 end
 
@@ -701,6 +709,16 @@ local function check_disabled_confirm_reasons()
   log("REGENERATE_CHUNK_TEST: disabled confirmation prominently explains all nine player-entity skips and busy jobs; valid selections remain enabled")
 end
 
+local function start_feedback_test()
+  select({ left_top = { x = 0, y = 0 }, right_bottom = { x = 393248, y = 32 } })
+  assert(not remote.call("regenerate-chunk-tests", "job") and panel().content.status.visible
+    and panel().content.status.caption[1] == "rct.too-large", "Action feedback was not shown without an active job")
+  local feedback = remote.call("regenerate-chunk-tests", "feedback", player.index)
+  assert(feedback.expires == game.tick + 600 and feedback.worker, "Action feedback did not start its exact 10-second timer")
+  feedback_first_deadline = feedback.expires
+  phase, ticks = "feedback-timeout", game.tick
+end
+
 local function finish()
   if cliff_area then
     log("REGENERATE_CHUNK_TESTS_PASSED")
@@ -841,10 +859,11 @@ script.on_event(defines.events.on_tick, function()
     assert(player.cursor_stack.valid_for_read and player.cursor_stack.name == TOOL,
       "Toolbar shortcut did not equip the selection tool")
     assert_checked_defaults()
+    assert_quiet_pane()
     assert_skip_modes(false, true)
     assert(panel().content.preserve_creep.style.left_margin == panel().content.enemies.style.left_margin,
       "Biter creep is still indented")
-    assert(tonumber(panel().content.status.caption[2]) == 12288, "The pane does not show the exact 12,288-chunk limit")
+    assert(tonumber(panel().titlebar.tool.tooltip[2]) == 12288, "The tool tooltip does not show the exact 12,288-chunk limit")
     local disabled_chunk_mode = panel().content.protect
     disabled_chunk_mode.state = true
     dispatch(defines.events.on_gui_checked_state_changed, { element = disabled_chunk_mode })
@@ -874,6 +893,7 @@ script.on_event(defines.events.on_tick, function()
     assert_skip_modes(false, false)
     click(panel().reset_options)
     assert_checked_defaults()
+    assert_quiet_pane()
     assert(panel().titlebar.tool.type == "sprite-button" and panel().titlebar.tool.sprite == "item/" .. TOOL,
       "The pane tool button does not use the regeneration icon")
     assert(panel().content.children[1] == panel().content.enemies and not panel().content.generation_heading,
@@ -973,6 +993,50 @@ script.on_event(defines.events.on_tick, function()
     assert(remote.call("regenerate-chunk-tests", "job") and not remote.call("regenerate-chunk-tests", "pending", player.index)
       and not panel().content.confirmation, "Confirmation-off mode did not start directly without a review dialog")
     phase, ticks = "filtered", game.tick
+    return
+  end
+
+  if phase == "feedback-idle" then
+    if game.tick - ticks < 2 then return end
+    assert_quiet_pane()
+    assert(not remote.call("regenerate-chunk-tests", "feedback", player.index).worker,
+      "An idle pane left its tick worker registered")
+    start_feedback_test()
+    return
+  end
+
+  if phase == "feedback-timeout" then
+    local elapsed = game.tick - ticks
+    assert(elapsed <= 920, "Panel feedback did not expire within its bounded test")
+    if elapsed == 300 then
+      select({ left_top = { x = 0, y = 0 }, right_bottom = { x = 0, y = 32 } })
+      local feedback = remote.call("regenerate-chunk-tests", "feedback", player.index)
+      assert(panel().content.status.caption[1] == "rct.empty-selection" and feedback.expires == game.tick + 600,
+        "New action feedback did not replace the message and restart the timer")
+      feedback_deadline = feedback.expires
+    elseif elapsed == 350 then
+      click(panel().titlebar.close)
+    elseif elapsed == 450 then
+      dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+      assert(panel().content.status.visible and panel().content.status.caption[1] == "rct.empty-selection"
+        and remote.call("regenerate-chunk-tests", "feedback", player.index).expires == feedback_deadline,
+        "Reopening the pane lost or extended unexpired feedback")
+    elseif game.tick == feedback_first_deadline then
+      assert(panel().content.status.visible and panel().content.status.caption[1] == "rct.empty-selection",
+        "Replacement feedback expired at the old message's deadline")
+    elseif elapsed == 899 then
+      assert(panel().content.status.visible and remote.call("regenerate-chunk-tests", "feedback", player.index).worker,
+        "Feedback disappeared before the 600-tick deadline")
+      click(panel().titlebar.close)
+    elseif elapsed == 901 then
+      local feedback = remote.call("regenerate-chunk-tests", "feedback", player.index)
+      assert(not feedback.message and not feedback.expires and not feedback.worker and feedback.expired_at == feedback_deadline,
+        "Closed-pane feedback did not expire at exactly 600 ticks or left an idle worker")
+      dispatch(defines.events.on_lua_shortcut, { prototype_name = TOOL })
+      assert_quiet_pane()
+      log("REGENERATE_CHUNK_TEST: action feedback expires at exactly 600 ticks, replacement resets the deadline, reopening does not extend it and no idle worker remains")
+      finish()
+    end
     return
   end
 
@@ -1727,6 +1791,6 @@ script.on_event(defines.events.on_tick, function()
       "Rail cleanup removed natural rocks from the entire chunk")
     log("REGENERATE_CHUNK_TEST: hard decorations and rock entities are excluded from preserved rails while soft grass and nearby rocks remain")
     check_disabled_confirm_reasons()
-    finish()
+    phase, ticks = "feedback-idle", game.tick
   end
 end)

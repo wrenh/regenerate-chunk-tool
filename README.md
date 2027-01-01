@@ -17,6 +17,12 @@ shortcut. This is a chunk-reset tool, not a copy of Broom's cleanup behavior.
    **Confirm action** defaults on. Turning it off starts regeneration immediately
    after selection, without the review pane. All other safeguards still apply.
 
+The pane has no permanent warning or selection-help text at the bottom. Action
+feedback clears 10 seconds of game time after its last update, including while
+the pane is closed. Reopening it does not extend the timer. Confirmation details
+remain until handled, and chat notifications are unchanged. The tool button's
+tooltip retains the selection limit and backup reminder.
+
 If confirmation is disabled, the review pane shows a prominent reason and
 guidance above the button, with the same reason in its tooltip. When every chunk
 is skipped for player-created entities, it explains how to switch from whole-chunk

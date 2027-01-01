@@ -45,7 +45,7 @@ $arguments = @(
     '--config', ('"' + (Join-Path $root 'config.ini') + '"'),
     '--mod-directory', ('"' + $mods + '"'),
     '--test-scenario', 'regenerate-chunk-tests',
-    '--test-ticks', '1500',
+    '--test-ticks', '2000',
     '--disable-audio'
 )
 $process = Start-Process -FilePath $FactorioPath -ArgumentList $arguments -Wait -PassThru `

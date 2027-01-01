@@ -2,6 +2,7 @@ local reset = require("scripts.reset")
 local M = {}
 M.name = "regenerate-chunk-tool-panel"
 local WIDTH = 408
+local STATUS_DURATION = 600
 
 function M.preferences(player)
   storage.preferences = storage.preferences or {}
@@ -20,6 +21,9 @@ function M.preferences(player)
   if value.options.preserve then value.options.protect = false end
   if not value.options.resources or not value.options.preserve then
     value.options.refill = false
+  end
+  if value.status and (not value.status_expires or game.tick >= value.status_expires) then
+    value.status, value.status_expires = nil, nil
   end
   return value
 end
@@ -51,7 +55,7 @@ function M.show(player)
   titlebar.heading.drag_target = panel
   spacer.drag_target = panel
   titlebar.add({ type = "sprite-button", name = "tool", sprite = "item/regenerate-chunk-tool",
-    style = "frame_action_button", tooltip = { "rct.tool-tooltip" } })
+    style = "frame_action_button", tooltip = { "rct.tool-tooltip", reset.limit } })
   titlebar.add({ type = "sprite-button", name = "close", style = "frame_action_button", sprite = "utility/close" })
 
   local content = panel.add({ type = "scroll-pane", name = "content", horizontal_scroll_policy = "never" })
@@ -87,11 +91,6 @@ function M.show(player)
   refill.style.left_margin = 20
   content.add({ type = "checkbox", name = "confirm_action", caption = { "rct.confirm-action" },
     state = preferences.options.confirm, tags = { option = "confirm" }, tooltip = { "rct.confirm-action-tooltip" } })
-  local warning_key = preferences.options.preserve and "rct.preserve-warning" or "rct.reset-warning"
-  local warning = content.add({ type = "label", caption = { warning_key } })
-  warning.style.single_line = false
-  warning.style.maximal_width = WIDTH - 40
-
   local pending = preferences.pending
   if pending and preferences.options.confirm then
     local confirmation = content.add({ type = "frame", name = "confirmation", direction = "vertical" })
@@ -126,8 +125,8 @@ function M.show(player)
       enabled = not disabled_reason, tooltip = disabled_reason })
     actions.add({ type = "button", name = "cancel", caption = { "rct.cancel" } })
   end
-  local status = content.add({ type = "label", name = "status", caption = preferences.status
-    or { preferences.options.confirm and "rct.select-hint" or "rct.select-immediate-hint", reset.limit } })
+  local status = content.add({ type = "label", name = "status", caption = preferences.status or "",
+    visible = preferences.status ~= nil })
   status.style.single_line = false
   status.style.maximal_width = WIDTH - 48
   local reset_options = panel.add({ type = "button", name = "reset_options",
@@ -142,9 +141,40 @@ function M.show(player)
 end
 
 function M.status(player, message)
-  M.preferences(player).status = message
+  local preferences = M.preferences(player)
+  preferences.status, preferences.status_expires = message, message and game.tick + STATUS_DURATION or nil
   local panel = player.gui.screen[M.name]
-  if panel then panel.content.status.caption = message end
+  if panel then
+    panel.content.status.caption = message or ""
+    panel.content.status.visible = message ~= nil
+  end
+end
+
+function M.has_status()
+  for _, preferences in pairs(storage.preferences or {}) do
+    if preferences.status then return true end
+  end
+  return false
+end
+
+function M.expire_statuses()
+  local pending = false
+  for index, preferences in pairs(storage.preferences or {}) do
+    if preferences.status then
+      if not preferences.status_expires or game.tick >= preferences.status_expires then
+        preferences.status, preferences.status_expires = nil, nil
+        local player = game.get_player(index)
+        local panel = player and player.gui.screen[M.name]
+        if panel then
+          panel.content.status.caption = ""
+          panel.content.status.visible = false
+        end
+      else
+        pending = true
+      end
+    end
+  end
+  return pending
 end
 
 function M.context(event)
